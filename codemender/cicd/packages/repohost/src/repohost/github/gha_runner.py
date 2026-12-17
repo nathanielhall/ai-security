@@ -27,6 +27,9 @@
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/runner-attribution/spec.md#req-0002
@@ -87,7 +90,6 @@ import shutil
 import sys
 import tempfile
 from typing import Any, Callable, Mapping, Optional, Sequence
-from urllib.parse import urlparse
 
 from codemender.cm import Finding
 from codemender.runner.commands.find_diff import (
@@ -126,11 +128,11 @@ from repohost.formatting import (
     default_render_verify_reply,
     verify_tag,
 )
-from repohost.github.client import is_bot_comment
+from repohost.github.client import is_bot_comment, resolve_server_url
 from repohost.github.repo_host import GitHubRepoHost
 from repohost.github.store import GitHubActionsArtifactStore
 from repohost.models import RepoHostError
-from repohost.store import ArtifactStore
+from repohost.store import ArtifactStore, ArtifactStoreError
 from repohost.workflow import (
     DEFAULT_MAX_CONCURRENT_VERIFIES,
     DEFAULT_VERIFY_LOCK_TTL_SECONDS,
@@ -387,17 +389,11 @@ def create_artifact_store(
         pass
 
   token = env.get("GITHUB_TOKEN", "")
-  server_url = env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-  api_url = env.get("GITHUB_API_URL") or (
-      "https://api.github.com"
-      if server_url == "https://github.com"
-      else f"{server_url}/api/v3"
-  )
   return GitHubActionsArtifactStore(
       repo=resolved_repo,
       pr_number=resolved_pr,
       token=token,
-      api_url=api_url,
+      env=env,
   )
 
 
@@ -482,10 +478,14 @@ def main(
     print(f"::error::Failed to load GITHUB_EVENT_PATH: {e}")
     return 1
 
-  if host is None:
-    host = create_repo_host(env, event=event)
-  if store is None:
-    store = create_artifact_store(env, event=event)
+  try:
+    if host is None:
+      host = create_repo_host(env, event=event)
+    if store is None:
+      store = create_artifact_store(env, event=event)
+  except (RepoHostError, ArtifactStoreError) as e:
+    print(f"::error::{e}")
+    return 1
 
   resolved_parallel = max_parallel_fixes(env)
   out_dir = (env.get("CODEMENDER_OUT_DIR") or "").strip() or None
@@ -771,9 +771,22 @@ def run_preflight(
     host: Optional[RepoHost] = None,
 ) -> int:
   """Fast pre-flight gate executed before WIF auth, gVisor, and Docker pull."""
+  def _resolve_preflight_host(
+      event_payload: Optional[Mapping[str, Any]] = None,
+  ) -> Optional[RepoHost]:
+    if host is not None:
+      return host
+    try:
+      return create_repo_host(env, event=event_payload)
+    except RepoHostError as e:
+      print(f"::error::{e}")
+      return None
+
   event_name = (env.get("GITHUB_EVENT_NAME") or "").strip()
   if event_name == "pull_request":
-    resolved_host = host if host is not None else create_repo_host(env)
+    resolved_host = _resolve_preflight_host()
+    if resolved_host is None:
+      return 1
     try:
       _parse_diff_workers(env)
     except ValueError as e:
@@ -786,7 +799,9 @@ def run_preflight(
     resolved_host.emit_ci_outputs({"should_run": "true"})
     return 0
   if event_name != "pull_request_review_comment":
-    resolved_host = host if host is not None else create_repo_host(env)
+    resolved_host = _resolve_preflight_host()
+    if resolved_host is None:
+      return 1
     resolved_host.emit_ci_outputs({"should_run": "false"})
     return 0
 
@@ -794,7 +809,9 @@ def run_preflight(
   repo = env.get("GITHUB_REPOSITORY", "")
   token = env.get("GITHUB_TOKEN", "")
   if not (event_path and os.path.isfile(event_path) and repo and token):
-    resolved_host = host if host is not None else create_repo_host(env)
+    resolved_host = _resolve_preflight_host()
+    if resolved_host is None:
+      return 1
     resolved_host.emit_ci_outputs({"should_run": "false"})
     return 0
 
@@ -805,13 +822,15 @@ def run_preflight(
       raise ValueError("GitHub event payload must be a JSON object.")
   except (OSError, ValueError) as e:
     logger.warning("Could not load GitHub event JSON in preflight: %s", e)
-    resolved_host = host if host is not None else create_repo_host(env)
+    resolved_host = _resolve_preflight_host()
+    if resolved_host is None:
+      return 1
     resolved_host.emit_ci_outputs({"should_run": "false"})
     return 0
 
-  resolved_host = (
-      host if host is not None else create_repo_host(env, event=event)
-  )
+  resolved_host = _resolve_preflight_host(event)
+  if resolved_host is None:
+    return 1
   comment = event.get("comment")
   comment_map = comment if isinstance(comment, Mapping) else {}
   pr = event.get("pull_request")
@@ -899,9 +918,13 @@ def run_verify(
     print("::error::Parent comment is not a CodeMender fix comment.")
     return 1
 
-  resolved_store = (
-      store if store is not None else create_artifact_store(env, event=event)
-  )
+  try:
+    resolved_store = (
+        store if store is not None else create_artifact_store(env, event=event)
+    )
+  except (RepoHostError, ArtifactStoreError) as e:
+    print(f"::error::{e}")
+    return 1
   verify_reply_id = (
       (env.get("CODEMENDER_VERIFY_REPLY_ID") or "").strip() or None
   )
@@ -1019,24 +1042,18 @@ def max_parallel_fixes(env: Mapping[str, str]) -> int:
 
 
 def _run_url(env: Mapping[str, str]) -> str:
-  """Builds a validated GitHub Actions workflow run URL, or empty string."""
-  server = (env.get("GITHUB_SERVER_URL") or "https://github.com").strip()
+  """Builds a validated HTTPS GitHub Actions workflow run URL, or ''."""
   repo = (env.get("GITHUB_REPOSITORY") or "").strip()
   run_id = (env.get("GITHUB_RUN_ID") or "").strip()
-  if not (server and repo and run_id):
+  if not (repo and run_id):
     return ""
-  if any(ch in _UNSAFE_URL_CHARS or ord(ch) < 0x20 for ch in server):
+  try:
+    server = resolve_server_url(
+        env=env, tokens=(env.get("GITHUB_TOKEN", ""),)
+    )
+  except RepoHostError:
     return ""
-  parsed = urlparse(server)
-  if (
-      parsed.scheme not in ("http", "https")
-      or not parsed.netloc
-      or parsed.username
-      or parsed.password
-      or parsed.params
-      or parsed.query
-      or parsed.fragment
-  ):
+  if any(ch in _UNSAFE_URL_CHARS for ch in server) or ";" in server:
     return ""
   owner, sep, repo_name = repo.partition("/")
   if (
@@ -1048,7 +1065,7 @@ def _run_url(env: Mapping[str, str]) -> str:
     return ""
   if not _SAFE_RUN_ID_RE.match(run_id):
     return ""
-  return f"{server.rstrip('/')}/{owner}/{repo_name}/actions/runs/{run_id}"
+  return f"{server}/{owner}/{repo_name}/actions/runs/{run_id}"
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007

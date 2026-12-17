@@ -13,7 +13,10 @@
 # limitations under the License.
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0003
 
@@ -21,7 +24,8 @@
 
 import io
 import json
-from unittest.mock import MagicMock
+import os
+from unittest.mock import MagicMock, patch
 import unittest
 import zipfile
 
@@ -34,15 +38,19 @@ from artifactstore import (
 from repohost.github.store import GitHubActionsArtifactStore
 
 
-def _mock_response(json_body, status_code=200, headers=None, text=None):
+def _mock_response(
+    json_body, status_code=200, headers=None, text=None, content=b""
+):
   resp = MagicMock()
   resp.status_code = status_code
   resp.json.return_value = json_body
-  resp.headers = headers or {}
+  resp.headers = dict(headers) if headers is not None else {}
   if text is not None:
     resp.text = text
   else:
     resp.text = json.dumps(json_body) if json_body is not None else ""
+  resp.content = content
+  resp.iter_content.return_value = [content] if content else []
   return resp
 
 
@@ -51,6 +59,20 @@ class TestGitHubActionsArtifactStore(unittest.TestCase):
 
   def setUp(self):
     self.mock_session = MagicMock()
+    env_patcher = patch.dict(
+        os.environ,
+        {
+            "GITHUB_API_URL": "",
+            "GITHUB_SERVER_URL": "",
+            "CODEMENDER_GITHUB_CA_BUNDLE": "",
+            "REQUESTS_CA_BUNDLE": "",
+            "CURL_CA_BUNDLE": "",
+            "SSL_CERT_FILE": "",
+        },
+        clear=False,
+    )
+    env_patcher.start()
+    self.addCleanup(env_patcher.stop)
 
   def test_is_instance_of_artifact_store(self):
     store = GitHubActionsArtifactStore(
@@ -89,8 +111,7 @@ class TestGitHubActionsArtifactStore(unittest.TestCase):
     with zipfile.ZipFile(buf, "w") as zf:
       zf.writestr("findings/finding-1.sarif", json.dumps(sarif_doc))
 
-    zip_resp = _mock_response({}, 200)
-    zip_resp.content = buf.getvalue()
+    zip_resp = _mock_response({}, 200, content=buf.getvalue())
     self.mock_session.get.side_effect = [
         _mock_response({"artifacts": [{"id": 101, "expired": False}]}),
         zip_resp,
@@ -121,8 +142,7 @@ class TestGitHubActionsArtifactStore(unittest.TestCase):
     with zipfile.ZipFile(buf, "w") as zf:
       zf.writestr("report.sarif", json.dumps(sarif_doc))
 
-    zip_resp = _mock_response({}, 200)
-    zip_resp.content = buf.getvalue()
+    zip_resp = _mock_response({}, 200, content=buf.getvalue())
     self.mock_session.get.side_effect = [
         _mock_response({"artifacts": [{"id": 202, "expired": False}]}),
         zip_resp,
@@ -173,8 +193,7 @@ class TestGitHubActionsArtifactStore(unittest.TestCase):
     with zipfile.ZipFile(buf, "w") as zf:
       zf.writestr("findings/finding-2.sarif", json.dumps(sarif_doc))
 
-    zip_resp = _mock_response({}, 200)
-    zip_resp.content = buf.getvalue()
+    zip_resp = _mock_response({}, 200, content=buf.getvalue())
     self.mock_session.get.side_effect = [
         _mock_response({"artifacts": [{"id": 102, "expired": False}]}),
         zip_resp,
@@ -205,8 +224,7 @@ class TestGitHubActionsArtifactStore(unittest.TestCase):
       info.file_size = 60 * 1024 * 1024  # > 50 MB limit
       zf.writestr(info, "{}")
 
-    zip_resp = _mock_response({}, 200)
-    zip_resp.content = buf.getvalue()
+    zip_resp = _mock_response({}, 200, content=buf.getvalue())
     self.mock_session.get.side_effect = [
         _mock_response({"artifacts": [{"id": 103, "expired": False}]}),
         zip_resp,
@@ -235,8 +253,7 @@ class TestGitHubActionsArtifactStore(unittest.TestCase):
     with zipfile.ZipFile(buf, "w") as zf:
       zf.writestr("findings/finding-1.sarif", json.dumps(sarif_doc))
 
-    zip_resp = _mock_response({}, 200)
-    zip_resp.content = buf.getvalue()
+    zip_resp = _mock_response({}, 200, content=buf.getvalue())
     self.mock_session.get.side_effect = [
         _mock_response({"artifacts": [{"id": 501, "expired": False}]}),
         zip_resp,
@@ -339,6 +356,62 @@ class TestGitHubActionsArtifactStore(unittest.TestCase):
     )
     with self.assertRaises(ArtifactStoreAuthError):
       store.get_finding_sarif("finding_abc")
+
+  def test_resolves_ghes_api_url_from_env_and_rejects_invalid_url(self):
+    self.mock_session.get.return_value = _mock_response({"artifacts": []})
+    store = GitHubActionsArtifactStore(
+        repo="owner/repo",
+        pr_number=42,
+        token="tok123",
+        session=self.mock_session,
+        env={"GITHUB_SERVER_URL": "https://ghes.example.com/"},
+    )
+    self.assertIsNone(store.get_finding_sarif("f1"))
+    called_url = self.mock_session.get.call_args.args[0]
+    self.assertTrue(
+        called_url.startswith("https://ghes.example.com/api/v3/repos/owner/repo/")
+    )
+    self.assertFalse(self.mock_session.get.call_args.kwargs["allow_redirects"])
+
+    with self.assertRaises(ArtifactStoreError):
+      GitHubActionsArtifactStore(
+          repo="owner/repo",
+          pr_number=42,
+          token="tok123",
+          env={"GITHUB_API_URL": "http://ghes.example.com/api/v3"},
+      )
+
+  def test_maps_ssrf_oversize_and_invalid_ca_to_artifact_store_error(self):
+    self.mock_session.get.side_effect = [
+        _mock_response({"artifacts": [{"id": 106, "expired": False}]}),
+        _mock_response(
+            {}, 302, headers={"Location": "https://169.254.169.254/latest"}
+        ),
+    ]
+    store = GitHubActionsArtifactStore(
+        repo="owner/repo",
+        pr_number=42,
+        token="tok123",
+        session=self.mock_session,
+    )
+    with self.assertRaises(ArtifactStoreError):
+      store.get_finding_sarif("f1")
+
+    self.mock_session.get.side_effect = [
+        _mock_response({"artifacts": [{"id": 107, "expired": False}]}),
+        _mock_response({}, 200, headers={"Content-Length": str(50 * 1024 * 1024 + 1)}),
+    ]
+    with self.assertRaises(ArtifactStoreError):
+      store.get_finding_sarif("f1")
+
+    bad_ca_store = GitHubActionsArtifactStore(
+        repo="owner/repo",
+        pr_number=42,
+        token="tok123",
+        env={"CODEMENDER_GITHUB_CA_BUNDLE": "false"},
+    )
+    with self.assertRaises(ArtifactStoreError):
+      bad_ca_store.get_finding_sarif("f1")
 
 
 if __name__ == "__main__":

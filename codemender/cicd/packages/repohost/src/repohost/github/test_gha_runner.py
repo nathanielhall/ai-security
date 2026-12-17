@@ -27,6 +27,9 @@
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/runner-attribution/spec.md#req-0002
 
 """Unit tests for the gha_runner entry point (`Workflow` + `ArtifactCache`)."""
@@ -1900,6 +1903,70 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
     self.assertIsInstance(store, gha_runner.GitHubActionsArtifactStore)
     self.assertEqual(store._repo, "custom-owner/custom-repo")
     self.assertEqual(store._pr_number, 123)
+
+  def test_create_artifact_store_ghes_routing_and_run_url_https_only(self):
+    ghes_store = gha_runner.create_artifact_store({
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_TOKEN": "tok",
+        "GITHUB_SERVER_URL": "https://GHES.EXAMPLE.COM/",
+    })
+    self.assertEqual(ghes_store._api_url, "https://ghes.example.com/api/v3")
+
+    with self.assertRaises(ArtifactStoreError):
+      gha_runner.create_artifact_store({
+          "GITHUB_REPOSITORY": "o/r",
+          "GITHUB_TOKEN": "tok",
+          "GITHUB_API_URL": "http://ghes.example.com/api/v3",
+      })
+
+    self.assertEqual(
+        gha_runner._run_url({
+            "GITHUB_SERVER_URL": "https://GHES.EXAMPLE.COM/",
+            "GITHUB_REPOSITORY": "o/r",
+            "GITHUB_RUN_ID": "42",
+        }),
+        "https://ghes.example.com/o/r/actions/runs/42",
+    )
+    self.assertEqual(
+        gha_runner._run_url({
+            "GITHUB_SERVER_URL": "http://ghes.example.com",
+            "GITHUB_REPOSITORY": "o/r",
+            "GITHUB_RUN_ID": "42",
+        }),
+        "",
+    )
+    self.assertEqual(
+        gha_runner._run_url({
+            "GITHUB_SERVER_URL": "https://ghes.example.com/a(b)",
+            "GITHUB_REPOSITORY": "o/r",
+            "GITHUB_RUN_ID": "42",
+        }),
+        "",
+    )
+
+  def test_main_and_preflight_fail_closed_on_invalid_github_api_url(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      event_path = Path(tmp) / "event.json"
+      event_path.write_text(
+          json.dumps({"pull_request": {"number": 7}}), encoding="utf-8"
+      )
+      bad_env = {
+          **_ENV,
+          "GITHUB_WORKSPACE": tmp,
+          "GITHUB_EVENT_PATH": str(event_path),
+          "GITHUB_API_URL": "http://ghes.example.com/api/v3",
+      }
+      buf = io.StringIO()
+      with patch("sys.stdout", buf):
+        rc = gha_runner.main(bad_env, argv=[])
+      self.assertEqual(rc, 1)
+      self.assertIn("::error::", buf.getvalue())
+
+      pre_buf = io.StringIO()
+      with patch("sys.stdout", pre_buf):
+        pre_rc = gha_runner.run_preflight(bad_env)
+      self.assertEqual(pre_rc, 1)
+      self.assertIn("::error::", pre_buf.getvalue())
 
   def test_export_scan_artifacts_exports_per_finding_bundle_and_warns(self):
     with tempfile.TemporaryDirectory() as tmp_str:

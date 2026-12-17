@@ -15,7 +15,10 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0003
 
@@ -23,10 +26,11 @@
 
 import datetime
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from repohost.base import RepoHost
 from repohost.github.repo_host import GitHubRepoHost
@@ -75,6 +79,20 @@ class TestGitHubRepoHost(unittest.TestCase):
         }
     }
     self.mock_session = MagicMock()
+    env_patcher = patch.dict(
+        os.environ,
+        {
+            "GITHUB_API_URL": "",
+            "GITHUB_SERVER_URL": "",
+            "CODEMENDER_GITHUB_CA_BUNDLE": "",
+            "REQUESTS_CA_BUNDLE": "",
+            "CURL_CA_BUNDLE": "",
+            "SSL_CERT_FILE": "",
+        },
+        clear=False,
+    )
+    env_patcher.start()
+    self.addCleanup(env_patcher.stop)
 
   def tearDown(self):
     self.temp_dir.cleanup()
@@ -1393,6 +1411,116 @@ class TestGitHubRepoHost(unittest.TestCase):
     host = GitHubRepoHost(event=self.default_event, token="")
     with self.assertRaises(RepoHostAuthError):
       host.add_reaction("123", "eyes")
+
+  def test_ghes_endpoint_resolution_and_fallback_server_url_validation(self):
+    host = GitHubRepoHost(
+        event=self.default_event,
+        token="dummy-token",
+        session=self.mock_session,
+        env={
+            "GITHUB_SERVER_URL": "https://GHES.EXAMPLE.COM/",
+            "GITHUB_RUN_ID": "900",
+        },
+    )
+    self.assertEqual(host._api_url, "https://ghes.example.com/api/v3")
+    self.mock_session.get.side_effect = [_mock_response([]), _mock_response([])]
+    host.list_existing_comments()
+    self.assertTrue(
+        self.mock_session.get.call_args_list[0].args[0].startswith(
+            "https://ghes.example.com/api/v3/repos/owner/repo/"
+        )
+    )
+
+    # Fallback #artifacts URL uses validated normalized GHES server URL.
+    result = host.post_suggestion(
+        SuggestedEdit(finding_id="f1", patch="diff", file_path=None)
+    )
+    self.assertEqual(
+        result.url,
+        "https://ghes.example.com/owner/repo/actions/runs/900#artifacts",
+    )
+
+    # Explicit invalid GITHUB_API_URL fails closed in __init__.
+    with self.assertRaises(RepoHostError):
+      GitHubRepoHost(
+          event=self.default_event,
+          token="dummy-token",
+          env={"GITHUB_API_URL": "http://ghes.example.com/api/v3"},
+      )
+
+    # Invalid GITHUB_SERVER_URL fails closed when building fallback URL.
+    bad_server_host = GitHubRepoHost(
+        event=self.default_event,
+        token="dummy-token",
+        session=self.mock_session,
+        env={
+            "GITHUB_API_URL": "https://ghes.example.com/api/v3",
+            "GITHUB_SERVER_URL": "http://ghes.example.com",
+            "GITHUB_RUN_ID": "900",
+        },
+    )
+    with self.assertRaises(RepoHostError):
+      bad_server_host.post_suggestion(
+          SuggestedEdit(finding_id="f1", patch="diff", file_path=None)
+      )
+
+  def test_rest_writes_disable_redirects_and_reject_3xx(self):
+    host = GitHubRepoHost(
+        event=self.default_event,
+        token="dummy-token",
+        session=self.mock_session,
+        env={"GITHUB_API_URL": "https://ghes.example.com/api/v3"},
+    )
+    redirect = _mock_response(
+        None, status_code=302, headers={"Location": "https://evil.example.com"}
+    )
+
+    self.mock_session.post.return_value = redirect
+    with self.assertRaises(RepoHostError):
+      host.reply_to_comment("10", "hello")
+    self.assertFalse(self.mock_session.post.call_args.kwargs["allow_redirects"])
+
+    with self.assertRaises(RepoHostError):
+      host.set_security_gate(SecurityGate(state=SecurityGateState.SUCCESS))
+    self.assertFalse(self.mock_session.post.call_args.kwargs["allow_redirects"])
+
+    with self.assertRaises(RepoHostError):
+      host.add_reaction("10", "eyes")
+    self.assertFalse(self.mock_session.post.call_args.kwargs["allow_redirects"])
+
+    with self.assertRaises(RepoHostError):
+      host.post_suggestion(
+          SuggestedEdit(
+              finding_id="f1", patch="diff", file_path="a.py", line=1
+          )
+      )
+    self.assertFalse(self.mock_session.post.call_args.kwargs["allow_redirects"])
+
+    self.mock_session.get.return_value = _mock_response([
+        {
+            "id": 55,
+            "user": {"type": "Bot"},
+            "body": "<!-- codemender-summary -->\nold",
+        }
+    ])
+    self.mock_session.patch.return_value = redirect
+    with self.assertRaises(RepoHostError):
+      host.upsert_summary("new")
+    self.assertFalse(self.mock_session.patch.call_args.kwargs["allow_redirects"])
+
+  def test_lazy_session_uses_env_ca_and_fails_closed_when_invalid(self):
+    host = GitHubRepoHost(
+        event=self.default_event,
+        token="dummy-token",
+        env={
+            "GITHUB_API_URL": "https://ghes.example.com/api/v3",
+            "CODEMENDER_GITHUB_CA_BUNDLE": "false",
+        },
+    )
+    # Non-HTTP calls still succeed without constructing a session.
+    self.assertEqual(host.get_change_context().change_id, "42")
+    with self.assertRaises(RepoHostError):
+      host.list_existing_comments()
 
 
 if __name__ == "__main__":

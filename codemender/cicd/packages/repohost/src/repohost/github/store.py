@@ -13,7 +13,10 @@
 # limitations under the License.
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0003
 
@@ -32,12 +35,13 @@ from artifactstore import (
     ArtifactStoreRateLimitError,
 )
 from repohost.github.client import (
-    GITHUB_API_URL,
     GitHubAuthError,
     GitHubClientError,
     GitHubRateLimitError,
     fetch_finding_sarif_from_artifact,
+    resolve_api_url,
 )
+from repohost.models import RepoHostError
 
 logger = logging.getLogger("codemender-github-artifactstore")
 
@@ -55,20 +59,29 @@ class GitHubActionsArtifactStore(ArtifactStore):
       repo: str,
       pr_number: Optional[int] = None,
       token: Optional[str] = None,
-      api_url: str = GITHUB_API_URL,
+      api_url: Optional[str] = None,
       session: Optional[requests.Session] = None,
+      env: Optional[Mapping[str, str]] = None,
   ) -> None:
     if not repo or not repo.strip():
       raise ArtifactStoreError(
           "GitHubActionsArtifactStore requires a non-empty repository name"
           " (e.g. 'owner/repo')."
       )
+    self._env: Mapping[str, str] = (
+        dict(os.environ) if env is None else dict(env)
+    )
     self._repo: str = repo.strip()
     self._pr_number: Optional[int] = pr_number
     self._token: str = (
-        token if token is not None else os.environ.get("GITHUB_TOKEN", "")
+        token if token is not None else self._env.get("GITHUB_TOKEN", "")
     ).strip()
-    self._api_url: str = api_url.rstrip("/")
+    try:
+      self._api_url: str = resolve_api_url(
+          api_url, env=self._env, tokens=(self._token,)
+      )
+    except RepoHostError as e:
+      raise ArtifactStoreError(str(e)) from e
     self._session: Optional[requests.Session] = session
 
   def get_finding_sarif(
@@ -104,6 +117,7 @@ class GitHubActionsArtifactStore(ArtifactStore):
           finding_id,
           api_url=self._api_url,
           session=self._session,
+          env=self._env,
       )
     except GitHubAuthError as e:
       raise ArtifactStoreAuthError(str(e)) from e
