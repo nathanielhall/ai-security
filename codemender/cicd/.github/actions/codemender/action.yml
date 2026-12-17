@@ -32,6 +32,7 @@
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
 name: CodeMender
 description: Run CodeMender (cm-runner) on pull requests via Cloud Run and report back on the PR.
 
@@ -94,11 +95,25 @@ inputs:
     required: false
     default: '3'
 
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
+outputs:
+  output_dir:
+    description: >-
+      Path to the run's Zone 1 staging directory on the runner.
+    value: ${{ steps.emit_outputs.outputs.output_dir }}
+  sarif_path:
+    description: >-
+      Path to `report.sarif` inside `output_dir` when the scan ran and produced
+      `report.sarif`, or empty string (`""`) when skipped by pre-flight or absent.
+    value: ${{ steps.emit_outputs.outputs.sarif_path }}
+
 runs:
   using: composite
   steps:
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.11'
 
@@ -159,9 +174,45 @@ runs:
         PYTHONSAFEPATH: '1'
       run: exec cm-github
 
-    - name: Upload CodeMender report artifacts
-      if: always() && steps.preflight.outputs.should_run == 'true'
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
+    - name: Export Zone 1 outputs
+      id: emit_outputs
+      if: always()
+      shell: bash
+      env:
+        OUT_DIR: ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}
+        SHOULD_RUN: ${{ steps.preflight.outputs.should_run }}
+      run: |
+        set -euo pipefail
+        printf 'output_dir=%s\n' "${OUT_DIR}" >> "${GITHUB_OUTPUT}"
+        if [[ "${SHOULD_RUN:-}" == "true" && -f "${OUT_DIR}/report.sarif" ]]; then
+          printf 'sarif_path=%s\n' "${OUT_DIR}/report.sarif" >> "${GITHUB_OUTPUT}"
+        else
+          printf 'sarif_path=\n' >> "${GITHUB_OUTPUT}"
+        fi
+
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
+    - name: Upload CodeMender report artifacts (github.com)
+      if: always() && steps.preflight.outputs.should_run == 'true' && github.server_url == 'https://github.com'
       uses: actions/upload-artifact@v4
+      with:
+        name: codemender-report-pr-${{ github.event.pull_request.number || github.run_id }}
+        path: |
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/report.sarif
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/report.md
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/findings/*.sarif
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/fixes/*.diff
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/verified/*.sarif
+        if-no-files-found: ignore
+        retention-days: ${{ inputs.artifact_retention_days }}
+
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
+    - name: Upload CodeMender report artifacts (GHES)
+      if: always() && steps.preflight.outputs.should_run == 'true' && github.server_url != 'https://github.com'
+      uses: actions/upload-artifact@v3
       with:
         name: codemender-report-pr-${{ github.event.pull_request.number || github.run_id }}
         path: |

@@ -13,10 +13,14 @@
 # limitations under the License.
 
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
 
-"""Unit tests for dual-mode PKG_DIR and explicit runner_image validation in composite actions."""
+"""Unit tests for composite actions and workflow contracts."""
 
 from pathlib import Path
 import re
@@ -24,6 +28,8 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+
+import yaml
 
 
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -34,6 +40,10 @@ _CODEMENDER_LOCAL_ACTION_DIR = _ACTIONS_DIR / "codemender-local"
 _CODEMENDER_YML = _CODEMENDER_ACTION_DIR / "action.yml"
 _CODEMENDER_LOCAL_YML = _CODEMENDER_LOCAL_ACTION_DIR / "action.yml"
 _CONSUMER_ONLY_WORKFLOWS = frozenset({"codemender-cicd-build-image-upstream.yml"})
+_EXPECTED_SETUP_PYTHON_REF = (
+    "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+)
+_SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 
 
 def _extract_step_run_block(yaml_text: str, step_name: str) -> str:
@@ -771,6 +781,233 @@ class TestUpstreamBuildImageWorkflow(unittest.TestCase):
           pushed,
       )
       self.assertNotIn("ghcr.io/example-org/codemender-runner", pushed)
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0002
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0011
+class TestGhesCompositeActionCompatibility(unittest.TestCase):
+  """Tests GHES upload-artifact split, Zone 1 outputs, and setup-python alignment."""
+
+  @classmethod
+  def _load_codemender_action(cls) -> tuple[str, dict]:
+    raw = _CODEMENDER_YML.read_text(encoding="utf-8")
+    return raw, yaml.safe_load(raw)
+
+  @staticmethod
+  def _parse_github_output(path: Path) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+      key, sep, value = line.partition("=")
+      if not sep:
+        raise AssertionError(f"Malformed GITHUB_OUTPUT line: {line!r}")
+      parsed[key] = value
+    return parsed
+
+  def test_conditional_upload_artifact_v4_and_v3_with_identical_config(self):
+    _, doc = self._load_codemender_action()
+    steps = doc["runs"]["steps"]
+    upload_steps = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    self.assertEqual(len(upload_steps), 2)
+
+    by_uses = {step["uses"]: step for step in upload_steps}
+    self.assertEqual(
+        set(by_uses.keys()),
+        {"actions/upload-artifact@v4", "actions/upload-artifact@v3"},
+    )
+
+    v4_step = by_uses["actions/upload-artifact@v4"]
+    v3_step = by_uses["actions/upload-artifact@v3"]
+    self.assertEqual(
+        v4_step["if"],
+        "always() && steps.preflight.outputs.should_run == 'true' && "
+        "github.server_url == 'https://github.com'",
+    )
+    self.assertEqual(
+        v3_step["if"],
+        "always() && steps.preflight.outputs.should_run == 'true' && "
+        "github.server_url != 'https://github.com'",
+    )
+
+    self.assertEqual(v4_step["with"], v3_step["with"])
+    shared_with = v4_step["with"]
+    self.assertEqual(
+        shared_with["name"],
+        "codemender-report-pr-${{ github.event.pull_request.number || github.run_id }}",
+    )
+    self.assertEqual(shared_with["if-no-files-found"], "ignore")
+    self.assertEqual(
+        shared_with["retention-days"],
+        "${{ inputs.artifact_retention_days }}",
+    )
+    self.assertIn("report.sarif", shared_with["path"])
+
+  def test_zone1_sarif_outputs_declared_and_wired_safely(self):
+    _, doc = self._load_codemender_action()
+    outputs = doc.get("outputs", {})
+    self.assertEqual(set(outputs.keys()), {"output_dir", "sarif_path"})
+    self.assertTrue(outputs["output_dir"].get("description"))
+    self.assertTrue(outputs["sarif_path"].get("description"))
+    self.assertEqual(
+        outputs["output_dir"]["value"],
+        "${{ steps.emit_outputs.outputs.output_dir }}",
+    )
+    self.assertEqual(
+        outputs["sarif_path"]["value"],
+        "${{ steps.emit_outputs.outputs.sarif_path }}",
+    )
+
+    steps = doc["runs"]["steps"]
+    run_idx = next(
+        i for i, s in enumerate(steps) if s.get("name") == "Run CodeMender"
+    )
+    emit_idx = next(
+        i for i, s in enumerate(steps) if s.get("id") == "emit_outputs"
+    )
+    self.assertGreater(emit_idx, run_idx)
+
+    run_step = steps[run_idx]
+    emit_step = steps[emit_idx]
+    expected_out_dir = (
+        "${{ runner.temp }}/codemender-out-"
+        "${{ github.run_id }}-${{ github.run_attempt }}"
+    )
+    self.assertEqual(run_step["env"]["CODEMENDER_OUT_DIR"], expected_out_dir)
+    self.assertEqual(emit_step["if"], "always()")
+    self.assertEqual(emit_step["shell"], "bash")
+    self.assertEqual(emit_step["env"]["OUT_DIR"], expected_out_dir)
+    self.assertEqual(
+        emit_step["env"]["SHOULD_RUN"],
+        "${{ steps.preflight.outputs.should_run }}",
+    )
+    # Zero shell expression interpolation inside run: (REQ-0006).
+    self.assertNotIn("${{", emit_step["run"])
+
+  def test_zone1_sarif_outputs_behavioral_execution(self):
+    _, doc = self._load_codemender_action()
+    emit_step = next(
+        s for s in doc["runs"]["steps"] if s.get("id") == "emit_outputs"
+    )
+    script = emit_step["run"]
+
+    cases = [
+        ("run_with_sarif", "true", "file", True),
+        ("run_missing_sarif", "true", "none", False),
+        ("run_missing_out_dir", "true", "no_dir", False),
+        ("run_sarif_is_dir", "true", "dir", False),
+        ("skipped_with_sarif", "false", "file", False),
+        ("empty_should_run_with_sarif", "", "file", False),
+    ]
+    for label, should_run, sarif_kind, expect_sarif in cases:
+      with self.subTest(case=label):
+        with tempfile.TemporaryDirectory() as tmp:
+          tmp_path = Path(tmp)
+          out_dir = tmp_path / "codemender-out-123-1"
+          if sarif_kind != "no_dir":
+            out_dir.mkdir()
+          if sarif_kind == "file":
+            (out_dir / "report.sarif").write_text('{"runs":[]}', encoding="utf-8")
+          elif sarif_kind == "dir":
+            (out_dir / "report.sarif").mkdir()
+
+          gh_out = tmp_path / "github_output.txt"
+          gh_out.write_text("", encoding="utf-8")
+          res = subprocess.run(
+              ["bash", "-c", script],
+              env={
+                  "PATH": "/usr/bin:/bin",
+                  "OUT_DIR": str(out_dir),
+                  "SHOULD_RUN": should_run,
+                  "GITHUB_OUTPUT": str(gh_out),
+              },
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          self.assertEqual(res.returncode, 0, msg=res.stderr)
+          emitted = self._parse_github_output(gh_out)
+          self.assertEqual(emitted["output_dir"], str(out_dir))
+          expected_sarif = (
+              str(out_dir / "report.sarif") if expect_sarif else ""
+          )
+          self.assertEqual(emitted["sarif_path"], expected_sarif)
+
+  def test_setup_python_unified_and_sha_pinned(self):
+    _, action_doc = self._load_codemender_action()
+    action_refs = [
+        step["uses"]
+        for step in action_doc["runs"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    self.assertEqual(action_refs, [_EXPECTED_SETUP_PYTHON_REF])
+    self.assertRegex(action_refs[0], _SHA_PIN_RE)
+
+    # Copy-able consumer example intentionally omits actions/setup-python (REQ-0002).
+    consumer_wf = yaml.safe_load(
+        (_REPO_ROOT / ".github" / "workflows" / "codemender-cicd-scan.yml")
+        .read_text(encoding="utf-8")
+    )
+    consumer_refs = [
+        step["uses"]
+        for step in consumer_wf["jobs"]["codemender"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    self.assertEqual(consumer_refs, [])
+
+    umbrella_root = next(
+        (
+            p
+            for p in _REPO_ROOT.parents
+            if (p / ".github" / "workflows" / "codemender-cicd-scan.yml").is_file()
+        ),
+        None,
+    )
+    if umbrella_root is not None:
+      root_wf = yaml.safe_load(
+          (umbrella_root / ".github" / "workflows" / "codemender-cicd-scan.yml")
+          .read_text(encoding="utf-8")
+      )
+      root_refs = [
+          step["uses"]
+          for step in root_wf["jobs"]["codemender"]["steps"]
+          if str(step.get("uses", "")).startswith("actions/setup-python@")
+      ]
+      self.assertEqual(root_refs, action_refs)
+      self.assertRegex(root_refs[0], _SHA_PIN_RE)
+
+  def test_no_ca_bundle_path_or_runs_on_parameterization(self):
+    raw, action_doc = self._load_codemender_action()
+    self.assertNotIn("ca_bundle_path", action_doc.get("inputs", {}))
+    self.assertNotIn("ca_bundle_path", raw)
+    self.assertNotIn("NODE_EXTRA_CA_CERTS", raw)
+
+    wf_paths = [
+        _REPO_ROOT / ".github" / "workflows" / "codemender-cicd-scan.yml",
+    ]
+    umbrella_root = next(
+        (
+            p
+            for p in _REPO_ROOT.parents
+            if (p / ".github" / "workflows" / "codemender-cicd-scan.yml").is_file()
+        ),
+        None,
+    )
+    if umbrella_root is not None:
+      wf_paths.append(
+          umbrella_root / ".github" / "workflows" / "codemender-cicd-scan.yml"
+      )
+    for wf_path in wf_paths:
+      with self.subTest(workflow=str(wf_path)):
+        wf_doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            wf_doc["jobs"]["codemender"]["runs-on"], "ubuntu-latest"
+        )
 
 
 if __name__ == "__main__":
