@@ -15,6 +15,12 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
+
+output "github_api_base_url" {
+  description = "Derived GitHub REST API base URL (null on github.com unless overridden; '<normalized_server_url>/api/v3/' on GHES)."
+  value       = local.github_api_base_url
+}
 
 output "oidc_issuer_uri" {
   description = "OIDC issuer URI for GitHub Actions."
@@ -48,8 +54,15 @@ output "short_repo_names" {
 
 output "next_step_private_key_injection" {
   description = "One-line command to securely inject the GitHub App Private Key using GitHub CLI without exposing it in Terraform state."
-  value       = <<-EOT
+  value = (
+    local.is_ghes ? <<-EOT
+# Authenticate GitHub CLI to your GitHub Enterprise Server host, then inject the GitHub App Private Key:
+gh auth login --hostname ${local.github_server_host}
+GH_HOST=${local.github_server_host} gh secret set GH_APP_PRIVATE_KEY --repo "${local.github_server_host}/<owner>/<repo>" < path/to/private-key.pem
+EOT
+    : <<-EOT
 # Inject GitHub App Private Key into your target repository:
 gh secret set GH_APP_PRIVATE_KEY --repo "<owner>/<repo>" < path/to/private-key.pem
 EOT
+  )
 }

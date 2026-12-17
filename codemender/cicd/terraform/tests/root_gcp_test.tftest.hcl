@@ -17,6 +17,7 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0002
 
@@ -199,6 +200,97 @@ run "cloud_run_mode_cloudbuild_trigger_auto_derives_github_repo_uri" {
   assert {
     condition     = module.gcp[0].cloudbuild_repo_uri == "https://github.com/test-org/ai-security.git"
     error_message = "Expected root module to auto-derive ai-security.git remote_uri from github_owner."
+  }
+}
+
+run "cloud_run_mode_ghes_cloudbuild_disabled_by_default" {
+  command = plan
+
+  variables {
+    github_server_url = "https://GHES.example.com/"
+    github_owner      = "https://ghes.example.com/acme-org/"
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.wif["github"].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  assert {
+    condition     = output.cloud_run_cloudbuild_trigger_id == null && module.gcp[0].cloudbuild_repo_uri == null
+    error_message = "Expected Cloud Build v2 repository and trigger to remain disabled by default for GHES."
+  }
+}
+
+run "cloud_run_mode_ghes_cloudbuild_trigger_auto_derives_custom_host_uri" {
+  command = plan
+
+  variables {
+    github_server_url     = "https://GHES.example.com/"
+    github_owner          = "https://ghes.example.com/acme-org/"
+    cloudbuild_connection = "ghes-conn"
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_service_account.cloudbuild_sa
+    override_during = plan
+    values = {
+      id    = "projects/test-codemender-project/serviceAccounts/codemender-cloudbuild-sa@test-codemender-project.iam.gserviceaccount.com"
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-cloudbuild-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-cloudbuild-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_cloudbuildv2_repository.runner_repo[0]
+    override_during = plan
+    values = {
+      id = "projects/test-codemender-project/locations/us-central1/connections/ghes-conn/repositories/codemender-runner-repo"
+    }
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_cloudbuild_trigger.runner_image[0]
+    override_during = plan
+    values = {
+      id = "projects/test-codemender-project/locations/us-central1/triggers/codemender-runner-image"
+    }
+  }
+
+  override_resource {
+    target          = module.wif["github"].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  assert {
+    condition     = module.gcp[0].cloudbuild_repo_uri == "https://ghes.example.com/acme-org/ai-security.git"
+    error_message = "Expected root module to auto-derive ai-security.git remote_uri from normalized GHES server URL and owner."
   }
 }
 

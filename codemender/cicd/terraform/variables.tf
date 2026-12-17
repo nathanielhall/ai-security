@@ -16,6 +16,8 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 
 # --- GCP Project & Identity Naming ---
 
@@ -191,7 +193,7 @@ variable "cloudbuild_connection" {
 variable "cloudbuild_repo_uri" {
   type        = string
   default     = ""
-  description = "Optional HTTPS Git clone URI (e.g. 'https://github.com/my-org/ai-security.git' or 'https://gitlab.com/my-group/ai-security.git') for Cloud Build v2 repository linking. Defaults to 'https://github.com/<github_owner>/ai-security.git' when github_owner is non-empty."
+  description = "Optional HTTPS Git clone URI (e.g. 'https://github.com/my-org/ai-security.git', 'https://ghes.example.com/my-org/ai-security.git', or 'https://gitlab.com/my-group/ai-security.git') for Cloud Build v2 repository linking. Defaults to '<normalized_github_server_url>/<normalized_github_owner>/ai-security.git' when normalized github_owner is non-empty."
 
   validation {
     condition     = trimspace(var.cloudbuild_repo_uri) == "" || startswith(trimspace(var.cloudbuild_repo_uri), "https://")
@@ -241,9 +243,31 @@ variable "github_owner" {
       var.gitlab != null ||
       trimspace(var.github_owner) != "" ||
       length(var.github_repositories) > 0 ||
-      var.github_scope_type != "org"
+      var.github_scope_type != "org" ||
+      local.github_host_or_oidc_configured
     )
-    error_message = "At least one repository host must be configured: set GitHub inputs (github_owner, github_repositories, or github_scope_type) or configure the gitlab object."
+    error_message = "At least one repository host must be configured: set GitHub inputs (github_owner, github_repositories, github_scope_type, github_server_url, github_api_base_url, github_oidc_issuer_uri, github_oidc_jwks_json, or github_oidc_allowed_audiences) or configure the gitlab object."
+  }
+
+  # Mirror modules/github/variables.tf so root plans fail fast on missing/bare-URL
+  # github_owner whenever GitHub is activated by host, repo, or OIDC inputs.
+  validation {
+    condition = (
+      !(
+        trimspace(var.github_owner) != "" ||
+        length(var.github_repositories) > 0 ||
+        var.github_scope_type != "org" ||
+        local.github_host_or_oidc_configured
+      ) ||
+      length(trim(replace(trimspace(var.github_owner), "/^(?i:https?)://[^/]+(?:/|$)/", ""), "/")) > 0 || (
+        var.github_scope_type == "repositories" &&
+        alltrue([
+          for r in var.github_repositories :
+          strcontains(trim(replace(trimspace(r), "/^(?i:https?)://[^/]+(?:/|$)/", ""), "/"), "/")
+        ])
+      )
+    )
+    error_message = "github_owner is required when GitHub is enabled and github_scope_type is 'org' or 'user', or when github_repositories contains short repository names without an 'owner/' prefix."
   }
 }
 
@@ -261,7 +285,7 @@ variable "github_scope_type" {
 variable "github_repositories" {
   type        = list(string)
   default     = []
-  description = "List of target GitHub repositories in 'repo', 'owner/repo', or 'https://github.com/owner/repo' format."
+  description = "List of target GitHub repositories in 'repo', 'owner/repo', or 'https://<host>/owner/repo(.git)' format."
 
   validation {
     condition     = var.github_scope_type != "repositories" || length(var.github_repositories) > 0
@@ -270,6 +294,61 @@ variable "github_repositories" {
 }
 
 # --- GitHub Platform & Authentication ---
+
+variable "github_server_url" {
+  type        = string
+  default     = "https://github.com"
+  nullable    = false
+  description = "HTTPS base URL of the GitHub host (e.g. 'https://github.com' or 'https://ghes.example.com'). Setting a non-github.com host activates GitHub and derives '/api/v3/' and '/_services/token' endpoints unless overridden."
+
+  validation {
+    condition     = can(regex("^(?i:https)://[^/@:\\s?#]+(:[1-9][0-9]{0,4})?(/[^@\\s?#]*)?$", trimspace(var.github_server_url)))
+    error_message = "github_server_url must be a valid HTTPS URL without userinfo ('@'), query strings ('?'), fragments ('#'), or embedded whitespace (for example, 'https://github.com' or 'https://ghes.example.com')."
+  }
+}
+
+variable "github_api_base_url" {
+  type        = string
+  default     = ""
+  nullable    = false
+  description = "Optional HTTPS override for the GitHub REST API base URL. When empty, defaults to null on github.com or '<normalized_github_server_url>/api/v3/' on GHES."
+
+  validation {
+    condition     = trimspace(var.github_api_base_url) == "" || can(regex("^(?i:https)://[^/@:\\s?#]+(:[1-9][0-9]{0,4})?(/[^@\\s?#]*)?$", trimspace(var.github_api_base_url)))
+    error_message = "github_api_base_url must be empty or a valid HTTPS URL without userinfo ('@'), query strings ('?'), fragments ('#'), or embedded whitespace."
+  }
+}
+
+variable "github_oidc_issuer_uri" {
+  type        = string
+  default     = ""
+  nullable    = false
+  description = "Optional HTTPS override for the GitHub Actions OIDC issuer URI. When empty, defaults to 'https://token.actions.githubusercontent.com' on github.com or '<normalized_github_server_url>/_services/token' on GHES."
+
+  validation {
+    condition     = trimspace(var.github_oidc_issuer_uri) == "" || can(regex("^(?i:https)://[^/@:\\s?#]+(:[1-9][0-9]{0,4})?(/[^@\\s?#]*)?$", trimspace(var.github_oidc_issuer_uri)))
+    error_message = "github_oidc_issuer_uri must be empty or a valid HTTPS URL without userinfo ('@'), query strings ('?'), fragments ('#'), or embedded whitespace."
+  }
+}
+
+variable "github_oidc_jwks_json" {
+  type        = string
+  default     = null
+  sensitive   = false
+  description = "Optional JWKS document containing public OIDC verification keys for GitHub/GHES (inline JSON text or readable file path; '~' is expanded). Forwarded strictly to module.wif[\"github\"] and never to other hosts."
+}
+
+variable "github_oidc_allowed_audiences" {
+  type        = list(string)
+  default     = []
+  nullable    = false
+  description = "Optional list of acceptable 'aud' claim values for GitHub/GHES OIDC tokens. Forwarded strictly to module.wif[\"github\"] and never to other hosts."
+
+  validation {
+    condition     = alltrue([for a in var.github_oidc_allowed_audiences : a != null && length(trimspace(a)) > 0])
+    error_message = "Each entry in github_oidc_allowed_audiences must be a non-empty, non-whitespace string."
+  }
+}
 
 variable "github_app_id" {
   type        = string

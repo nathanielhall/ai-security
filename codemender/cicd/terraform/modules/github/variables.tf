@@ -15,6 +15,45 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
+
+# --- GitHub Host & OIDC Endpoint Configuration ---
+
+variable "github_server_url" {
+  type        = string
+  default     = "https://github.com"
+  nullable    = false
+  description = "HTTPS base URL of the GitHub host (e.g. 'https://github.com' or 'https://ghes.example.com'). Normalized by trimming whitespace, lowercasing scheme and hostname, and stripping trailing slashes."
+
+  validation {
+    condition     = can(regex("^(?i:https)://[^/@:\\s?#]+(:[1-9][0-9]{0,4})?(/[^@\\s?#]*)?$", trimspace(var.github_server_url)))
+    error_message = "github_server_url must be a valid HTTPS URL without userinfo ('@'), query strings ('?'), fragments ('#'), or embedded whitespace (for example, 'https://github.com' or 'https://ghes.example.com')."
+  }
+}
+
+variable "github_api_base_url" {
+  type        = string
+  default     = ""
+  nullable    = false
+  description = "Optional HTTPS override for the GitHub REST API base URL. When empty, defaults to null on github.com or '<normalized_github_server_url>/api/v3/' on GHES."
+
+  validation {
+    condition     = trimspace(var.github_api_base_url) == "" || can(regex("^(?i:https)://[^/@:\\s?#]+(:[1-9][0-9]{0,4})?(/[^@\\s?#]*)?$", trimspace(var.github_api_base_url)))
+    error_message = "github_api_base_url must be empty or a valid HTTPS URL without userinfo ('@'), query strings ('?'), fragments ('#'), or embedded whitespace."
+  }
+}
+
+variable "oidc_issuer_uri" {
+  type        = string
+  default     = ""
+  nullable    = false
+  description = "Optional HTTPS override for the GitHub Actions OIDC issuer URI. When empty, defaults to 'https://token.actions.githubusercontent.com' on github.com or '<normalized_github_server_url>/_services/token' on GHES."
+
+  validation {
+    condition     = trimspace(var.oidc_issuer_uri) == "" || can(regex("^(?i:https)://[^/@:\\s?#]+(:[1-9][0-9]{0,4})?(/[^@\\s?#]*)?$", trimspace(var.oidc_issuer_uri)))
+    error_message = "oidc_issuer_uri must be empty or a valid HTTPS URL without userinfo ('@'), query strings ('?'), fragments ('#'), or embedded whitespace."
+  }
+}
 
 # --- GitHub OIDC Scoping & Target Repositories ---
 
@@ -36,11 +75,11 @@ variable "github_owner" {
 
   validation {
     condition = (
-      length(trimspace(var.github_owner)) > 0 || (
+      length(trim(replace(trimspace(var.github_owner), "/^(?i:https?)://[^/]+(?:/|$)/", ""), "/")) > 0 || (
         var.github_scope_type == "repositories" &&
         alltrue([
           for r in var.github_repositories :
-          strcontains(trimsuffix(replace(replace(trimspace(r), "https://github.com/", ""), "http://github.com/", ""), "/"), "/")
+          strcontains(trim(replace(trimspace(r), "/^(?i:https?)://[^/]+(?:/|$)/", ""), "/"), "/")
         ])
       )
     )
@@ -51,7 +90,7 @@ variable "github_owner" {
 variable "github_repositories" {
   type        = list(string)
   default     = []
-  description = "List of target GitHub repositories in 'repo', 'owner/repo', or 'https://github.com/owner/repo' format."
+  description = "List of target GitHub repositories in 'repo', 'owner/repo', or 'https://<host>/owner/repo(.git)' format."
 
   validation {
     condition     = var.github_scope_type != "repositories" || length(var.github_repositories) > 0

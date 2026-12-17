@@ -12,20 +12,58 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Governing: docs/openspec/specs/tech/components/cloud-build/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 
 locals {
   gcp_module_bucket_name       = ""
   gcp_module_job_name          = ""
   gcp_module_runtime_sa_emails = []
 
-  # Activate GitHub strictly from non-sensitive identity/repository inputs so
+  github_server_url_parts = try(
+    regex("^(?i:https)://([^/@:\\s?#]+(?::[1-9][0-9]{0,4})?)(.*)$", trimspace(var.github_server_url)),
+    null,
+  )
+
+  normalized_github_server_url = (
+    local.github_server_url_parts != null
+    ? trim("https://${lower(local.github_server_url_parts[0])}${local.github_server_url_parts[1]}", "/")
+    : "https://github.com"
+  )
+
+  github_api_base_url_override_parts = (
+    trimspace(var.github_api_base_url) != ""
+    ? try(regex("^(?i:https)://([^/@:\\s?#]+(?::[1-9][0-9]{0,4})?)(.*)$", trimspace(var.github_api_base_url)), null)
+    : null
+  )
+
+  # Derived strictly from variables so provider "github" stays acyclic with module.github.
+  effective_github_api_base_url = (
+    local.github_api_base_url_override_parts != null
+    ? "${trim("https://${lower(local.github_api_base_url_override_parts[0])}${local.github_api_base_url_override_parts[1]}", "/")}/"
+    : (local.normalized_github_server_url != "https://github.com" ? "${local.normalized_github_server_url}/api/v3/" : null)
+  )
+
+  # Kept separate from var.github_owner so var.github_owner's validation stays acyclic.
+  github_host_or_oidc_configured = (
+    local.normalized_github_server_url != "https://github.com" ||
+    trimspace(var.github_api_base_url) != "" ||
+    trimspace(var.github_oidc_issuer_uri) != "" ||
+    (var.github_oidc_jwks_json != null && trimspace(var.github_oidc_jwks_json) != "") ||
+    length(var.github_oidc_allowed_audiences) > 0
+  )
+
+  # Activate GitHub strictly from non-sensitive identity/repository/host inputs so
   # sensitive auth variables never taint local.enabled_hosts for_each keys.
   github_enabled = (
     trimspace(var.github_owner) != "" ||
     length(var.github_repositories) > 0 ||
-    var.github_scope_type != "org"
+    var.github_scope_type != "org" ||
+    local.github_host_or_oidc_configured
   )
 
   gitlab_enabled = var.gitlab != null
@@ -60,6 +98,14 @@ locals {
     : local.gcp_module_runtime_sa_emails
   )
 
+  # Defined here (with zero module.gcp references) so root_test.tftest.hcl can assert
+  # it without breaking local-mode distribution stripping when gcp.tf is omitted.
+  effective_cloudbuild_repo_uri = (
+    trimspace(var.cloudbuild_repo_uri) != ""
+    ? trimspace(var.cloudbuild_repo_uri)
+    : (local.normalized_github_owner != "" ? "${local.normalized_github_server_url}/${local.normalized_github_owner}/ai-security.git" : "")
+  )
+
   # Keep GitHub's configurable WIF IDs for backward compatibility while isolating GitLab
   # onto distinct prefixed IDs so both hosts can share one Terraform state without collisions.
   wif_host_names = {
@@ -83,6 +129,8 @@ locals {
         oidc_issuer_uri          = module.github[0].oidc_issuer_uri
         oidc_attribute_mapping   = tomap(module.github[0].oidc_attribute_mapping)
         oidc_attribute_condition = module.github[0].oidc_attribute_condition
+        oidc_jwks_json           = var.github_oidc_jwks_json
+        oidc_allowed_audiences   = tolist(var.github_oidc_allowed_audiences)
         wif_principal_subpaths   = tolist(module.github[0].wif_principal_subpaths)
       }
     } : {},
@@ -91,6 +139,8 @@ locals {
         oidc_issuer_uri          = module.gitlab[0].oidc_issuer_uri
         oidc_attribute_mapping   = tomap(module.gitlab[0].oidc_attribute_mapping)
         oidc_attribute_condition = module.gitlab[0].oidc_attribute_condition
+        oidc_jwks_json           = tostring(null)
+        oidc_allowed_audiences   = tolist([])
         wif_principal_subpaths   = tolist(module.gitlab[0].wif_principal_subpaths)
       }
     } : {},
@@ -113,6 +163,8 @@ module "wif" {
   oidc_issuer_uri             = local.host_oidc[each.key].oidc_issuer_uri
   oidc_attribute_mapping      = local.host_oidc[each.key].oidc_attribute_mapping
   oidc_attribute_condition    = local.host_oidc[each.key].oidc_attribute_condition
+  oidc_jwks_json              = local.host_oidc[each.key].oidc_jwks_json
+  oidc_allowed_audiences      = local.host_oidc[each.key].oidc_allowed_audiences
   wif_principal_subpaths      = local.host_oidc[each.key].wif_principal_subpaths
 }
 
@@ -120,6 +172,9 @@ module "github" {
   source = "./modules/github"
   count  = local.github_enabled ? 1 : 0
 
+  github_server_url              = var.github_server_url
+  github_api_base_url            = var.github_api_base_url
+  oidc_issuer_uri                = var.github_oidc_issuer_uri
   github_scope_type              = var.github_scope_type
   github_owner                   = var.github_owner
   github_repositories            = var.github_repositories

@@ -1,0 +1,53 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0010
+
+# Copy this file to terraform.tfvars and fill in all TODO values.
+
+# Required: Google Cloud Project ID hosting shared Cloud Run and GCS resources.
+project_id = "TODO"
+
+# Regional Google Cloud location (must not be "global").
+region = "us-central1"
+
+# Optional prefix for GCP resource names. Use distinct prefixes if deploying
+# separate core-gcp stacks for strict storage-level tenant isolation.
+# resource_prefix = "codemender"
+
+# Optional GCS transit/reports bucket settings.
+# reports_bucket_name     = ""
+# reports_bucket_ttl_days = 7
+
+# Optional Cloud Run worker sizing.
+# runner_cpu     = "2"
+# runner_memory  = "8Gi"
+# runner_timeout = "3600s"
+
+# Optional Day-0 Cloud Build image bootstrap.
+# auto_build_image = true
+
+# Optional VPC/NAT egress.
+# create_vpc_and_nat        = false
+# existing_vpc_connector_id = null
+# vpc_connector_cidr        = "10.0.0.0/26"
+
+# Leave cloudbuild_connection and cloudbuild_repository_id unset ("") for
+# private GHES deployments without inbound Cloud Build host connections.
+# Deploy image updates outbound with next_step_cloud_build_command or
+# `make deploy-cloudrun`.
+# cloudbuild_connection           = ""
+# cloudbuild_repo_uri             = ""
+# cloudbuild_repository_id        = ""
+# cloudbuild_trigger_branch_regex = "^main$"

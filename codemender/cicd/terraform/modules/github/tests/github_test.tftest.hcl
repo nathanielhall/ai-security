@@ -16,6 +16,7 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 # Hermetic unit tests for GitHub OIDC scoping and repository bootstrap module
 
 mock_provider "github" {}
@@ -35,8 +36,18 @@ run "local_mode_github_resources_and_oidc_outputs" {
   command = plan
 
   assert {
+    condition     = output.github_api_base_url == null
+    error_message = "Expected github_api_base_url to be null by default on github.com."
+  }
+
+  assert {
     condition     = output.oidc_issuer_uri == "https://token.actions.githubusercontent.com"
     error_message = "Expected oidc_issuer_uri to match GitHub Actions OIDC issuer."
+  }
+
+  assert {
+    condition     = !strcontains(output.next_step_private_key_injection, "--hostname") && !strcontains(output.next_step_private_key_injection, "GH_HOST")
+    error_message = "Expected next_step_private_key_injection to omit GHES host guidance on github.com."
   }
 
   assert {
@@ -172,6 +183,305 @@ run "empty_github_owner_rejected_in_org_scope" {
 
   expect_failures = [
     var.github_owner,
+  ]
+}
+
+run "normalized_github_com_url_preserves_defaults" {
+  command = plan
+
+  variables {
+    github_server_url = "  HTTPS://GITHUB.COM///  "
+  }
+
+  assert {
+    condition     = output.github_api_base_url == null
+    error_message = "Expected normalized github.com server URL to keep github_api_base_url null."
+  }
+
+  assert {
+    condition     = output.oidc_issuer_uri == "https://token.actions.githubusercontent.com"
+    error_message = "Expected normalized github.com server URL to keep default oidc_issuer_uri."
+  }
+
+  assert {
+    condition     = !strcontains(output.next_step_private_key_injection, "--hostname")
+    error_message = "Expected normalized github.com server URL to keep github.com CLI guidance."
+  }
+}
+
+run "ghes_derivation_and_arbitrary_host_stripping" {
+  command = plan
+
+  variables {
+    github_server_url = "  https://GHES.example.com/  "
+    github_owner      = "HTTPS://GHES.example.com/acme-org/"
+    github_scope_type = "repositories"
+    github_repositories = [
+      "repo-a",
+      "https://ghes.example.com:8443/acme-org/repo-b.git",
+      "http://ghes.example.com/acme-org/repo-c///",
+    ]
+  }
+
+  assert {
+    condition     = output.github_api_base_url == "https://ghes.example.com/api/v3/"
+    error_message = "Expected github_api_base_url to derive 'https://ghes.example.com/api/v3/'."
+  }
+
+  assert {
+    condition     = output.oidc_issuer_uri == "https://ghes.example.com/_services/token"
+    error_message = "Expected oidc_issuer_uri to derive 'https://ghes.example.com/_services/token'."
+  }
+
+  assert {
+    condition     = tolist(output.full_repo_names) == tolist(["acme-org/repo-a", "acme-org/repo-b", "acme-org/repo-c"])
+    error_message = "Expected full_repo_names to strip arbitrary-host prefixes, ports, trailing slashes, and .git suffixes."
+  }
+
+  assert {
+    condition     = output.short_repo_names == toset(["repo-a", "repo-b", "repo-c"])
+    error_message = "Expected short_repo_names to contain unique short repo names."
+  }
+
+  assert {
+    condition     = strcontains(output.next_step_private_key_injection, "--hostname ghes.example.com") && strcontains(output.next_step_private_key_injection, "GH_HOST=ghes.example.com")
+    error_message = "Expected next_step_private_key_injection to include --hostname and GH_HOST guidance for ghes.example.com."
+  }
+}
+
+run "ghes_port_stripped_from_gh_cli_hostname" {
+  command = plan
+
+  variables {
+    github_server_url = "https://GHES.example.com:8443/"
+  }
+
+  assert {
+    condition     = output.github_api_base_url == "https://ghes.example.com:8443/api/v3/"
+    error_message = "Expected port to be preserved in derived github_api_base_url."
+  }
+
+  assert {
+    condition     = output.oidc_issuer_uri == "https://ghes.example.com:8443/_services/token"
+    error_message = "Expected port to be preserved in derived oidc_issuer_uri."
+  }
+
+  assert {
+    condition     = strcontains(output.next_step_private_key_injection, "--hostname ghes.example.com") && !strcontains(output.next_step_private_key_injection, "--hostname ghes.example.com:8443") && strcontains(output.next_step_private_key_injection, "GH_HOST=ghes.example.com")
+    error_message = "Expected port to be stripped from --hostname and GH_HOST guidance."
+  }
+}
+
+run "ghes_explicit_overrides_and_path_case_preserved" {
+  command = plan
+
+  variables {
+    github_server_url   = "https://ghes.example.com"
+    github_api_base_url = "HTTPS://API.example.com/CustomPath/v3"
+    oidc_issuer_uri     = "HTTPS://IDP.example.com/CustomIssuer/"
+  }
+
+  assert {
+    condition     = output.github_api_base_url == "https://api.example.com/CustomPath/v3/"
+    error_message = "Expected github_api_base_url override to lowercase scheme/host, preserve path case, and append a trailing slash."
+  }
+
+  assert {
+    condition     = output.oidc_issuer_uri == "https://idp.example.com/CustomIssuer"
+    error_message = "Expected oidc_issuer_uri override to lowercase scheme/host, preserve path case, and strip trailing slashes."
+  }
+}
+
+run "github_com_explicit_overrides_applied" {
+  command = plan
+
+  variables {
+    github_api_base_url = "https://proxy.example.com/api/v3/"
+    oidc_issuer_uri     = "https://oidc.example.com/tokens"
+  }
+
+  assert {
+    condition     = output.github_api_base_url == "https://proxy.example.com/api/v3/"
+    error_message = "Expected explicit github_api_base_url override to apply on github.com."
+  }
+
+  assert {
+    condition     = output.oidc_issuer_uri == "https://oidc.example.com/tokens"
+    error_message = "Expected explicit oidc_issuer_uri override to apply on github.com."
+  }
+}
+
+run "bare_url_owner_without_trailing_slash_rejected" {
+  command = plan
+
+  variables {
+    github_scope_type = "org"
+    github_owner      = "https://ghes.example.com"
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
+}
+
+run "bare_url_owner_with_trailing_slash_rejected" {
+  command = plan
+
+  variables {
+    github_scope_type = "org"
+    github_owner      = "https://ghes.example.com/"
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
+}
+
+run "ownerless_arbitrary_host_repo_url_rejected_without_owner" {
+  command = plan
+
+  variables {
+    github_scope_type   = "repositories"
+    github_owner        = ""
+    github_repositories = ["https://ghes.example.com/repo-only"]
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
+}
+
+run "bare_repo_url_without_trailing_slash_rejected_without_owner" {
+  command = plan
+
+  variables {
+    github_scope_type   = "repositories"
+    github_owner        = ""
+    github_repositories = ["https://ghes.example.com"]
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
+}
+
+run "reject_http_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "http://ghes.example.com"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_non_http_scheme_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "ftp://ghes.example.com"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_missing_hostname_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "https://"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_port_only_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "https://:8443"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_userinfo_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "https://user@ghes.example.com"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_query_string_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "https://ghes.example.com?foo=bar"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_fragment_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "https://ghes.example.com#frag"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_whitespace_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "https://ghes example.com"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "reject_invalid_github_api_base_url" {
+  command = plan
+
+  variables {
+    github_api_base_url = "http://ghes.example.com/api/v3/"
+  }
+
+  expect_failures = [
+    var.github_api_base_url,
+  ]
+}
+
+run "reject_invalid_oidc_issuer_uri" {
+  command = plan
+
+  variables {
+    oidc_issuer_uri = "https://ghes.example.com/_services/token?x=1"
+  }
+
+  expect_failures = [
+    var.oidc_issuer_uri,
   ]
 }
 
