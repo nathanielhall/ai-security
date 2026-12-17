@@ -15,16 +15,20 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0003
 
 """GitHub repository host implementation for CodeMender."""
 
+import contextlib
 import json
 import logging
 import os
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 import requests
 
@@ -40,8 +44,10 @@ from repohost.formatting import (
     truncate_status_description,
 )
 from repohost.github.client import (
-    GITHUB_API_URL,
+    create_github_session,
     is_bot_comment,
+    resolve_api_url,
+    resolve_server_url,
     truncate_comment_body,
 )
 from repohost.models import (
@@ -81,7 +87,7 @@ class GitHubRepoHost(RepoHost):
       head_sha: Optional[str] = None,
       event: Optional[Mapping[str, Any]] = None,
       env: Optional[Mapping[str, str]] = None,
-      api_url: str = GITHUB_API_URL,
+      api_url: Optional[str] = None,
       session: Optional[requests.Session] = None,
   ) -> None:
     self._env: Mapping[str, str] = (
@@ -94,9 +100,20 @@ class GitHubRepoHost(RepoHost):
     self._pr_number: Optional[int] = pr_number
     self._head_sha: Optional[str] = head_sha
     self._event: Optional[Mapping[str, Any]] = event
-    self._api_url: str = api_url.rstrip("/")
+    self._api_url: str = resolve_api_url(
+        api_url, env=self._env, tokens=(self._token,)
+    )
     self._session: Optional[requests.Session] = session
     self._cached_context: Optional[ChangeContext] = None
+
+  @contextlib.contextmanager
+  def _open_session(self) -> Iterator[requests.Session]:
+    """Yields the injected session or a newly created verified session."""
+    if self._session is not None:
+      yield self._session
+      return
+    with create_github_session(env=self._env) as session:
+      yield session
 
   def _headers(self) -> dict[str, str]:
     headers = {
@@ -110,16 +127,33 @@ class GitHubRepoHost(RepoHost):
   def _check_response(self, resp: requests.Response, context: str) -> None:
     check_response(resp, context, (self._token,), host_name="GitHub")
 
-  def _get_pages(self, url: str, context: str) -> list[dict[str, Any]]:
-    return get_pages(
-        self._session,
-        url,
-        context,
-        api_url=self._api_url,
-        headers=self._headers(),
-        tokens=(self._token,),
-        host_name="GitHub",
-    )
+  def _get_pages(
+      self,
+      url: str,
+      context: str,
+      *,
+      session: Optional[requests.Session] = None,
+  ) -> list[dict[str, Any]]:
+    if session is not None:
+      return get_pages(
+          session,
+          url,
+          context,
+          api_url=self._api_url,
+          headers=self._headers(),
+          tokens=(self._token,),
+          host_name="GitHub",
+      )
+    with self._open_session() as active:
+      return get_pages(
+          active,
+          url,
+          context,
+          api_url=self._api_url,
+          headers=self._headers(),
+          tokens=(self._token,),
+          host_name="GitHub",
+      )
 
   def _ensure_pr_context(self) -> None:
     if self._cached_context is None:
@@ -339,31 +373,34 @@ class GitHubRepoHost(RepoHost):
     comments: list[Comment] = []
     seen_comment_ids: set[str] = set()
 
-    # 1. Fetch review comments (suggestions, patches, and verify replies).
-    review_url = (
-        f"{self._api_url}/repos/{self._repo}/pulls/{self._pr_number}/comments"
-        "?per_page=100"
-    )
-    for item in self._get_pages(review_url, "review comments"):
-      if not isinstance(item, dict):
-        continue
-      comment = self._classify_review_comment(item)
-      if comment is not None and comment.comment_id not in seen_comment_ids:
-        comments.append(comment)
-        seen_comment_ids.add(comment.comment_id)
+    with self._open_session() as session:
+      # 1. Fetch review comments (suggestions, patches, and verify replies).
+      review_url = (
+          f"{self._api_url}/repos/{self._repo}/pulls/{self._pr_number}/comments"
+          "?per_page=100"
+      )
+      for item in self._get_pages(
+          review_url, "review comments", session=session
+      ):
+        if not isinstance(item, dict):
+          continue
+        comment = self._classify_review_comment(item)
+        if comment is not None and comment.comment_id not in seen_comment_ids:
+          comments.append(comment)
+          seen_comment_ids.add(comment.comment_id)
 
-    # 2. Fetch issue comments (sticky summary and fallback patches).
-    issue_url = (
-        f"{self._api_url}/repos/{self._repo}/issues/{self._pr_number}/comments"
-        "?per_page=100"
-    )
-    for item in self._get_pages(issue_url, "issue comments"):
-      if not isinstance(item, dict):
-        continue
-      comment = self._classify_issue_comment(item)
-      if comment is not None and comment.comment_id not in seen_comment_ids:
-        comments.append(comment)
-        seen_comment_ids.add(comment.comment_id)
+      # 2. Fetch issue comments (sticky summary and fallback patches).
+      issue_url = (
+          f"{self._api_url}/repos/{self._repo}/issues/{self._pr_number}"
+          "/comments?per_page=100"
+      )
+      for item in self._get_pages(issue_url, "issue comments", session=session):
+        if not isinstance(item, dict):
+          continue
+        comment = self._classify_issue_comment(item)
+        if comment is not None and comment.comment_id not in seen_comment_ids:
+          comments.append(comment)
+          seen_comment_ids.add(comment.comment_id)
 
     return comments
 
@@ -378,8 +415,6 @@ class GitHubRepoHost(RepoHost):
     """
     self._ensure_pr_context()
     self._require_token("post_suggestion")
-
-    session = self._session or requests
 
     # 1. Attempt inline review suggestion if file_path and line are provided.
     if (
@@ -433,9 +468,14 @@ class GitHubRepoHost(RepoHost):
           f"{self._api_url}/repos/{self._repo}/pulls/{self._pr_number}"
           "/comments"
       )
-      resp = session.post(
-          url, headers=self._headers(), json=payload, timeout=20
-      )
+      with self._open_session() as session:
+        resp = session.post(
+            url,
+            headers=self._headers(),
+            json=payload,
+            timeout=20,
+            allow_redirects=False,
+        )
       if resp.status_code == 201:
         data = parse_json(
             resp, f"inline suggestion on {suggestion.file_path}", (self._token,)
@@ -476,9 +516,14 @@ class GitHubRepoHost(RepoHost):
           "path": suggestion.file_path,
           "subject_type": "file",
       }
-      resp = session.post(
-          url, headers=self._headers(), json=file_payload, timeout=20
-      )
+      with self._open_session() as session:
+        resp = session.post(
+            url,
+            headers=self._headers(),
+            json=file_payload,
+            timeout=20,
+            allow_redirects=False,
+        )
       if resp.status_code == 201:
         data = parse_json(
             resp, f"file-level patch on {suggestion.file_path}", (self._token,)
@@ -498,10 +543,8 @@ class GitHubRepoHost(RepoHost):
 
     # 3. Fallback to workflow run artifacts link when review comments cannot
     # be posted (e.g. line or file is entirely outside the PR diff).
-    server_url = self._env.get(
-        "GITHUB_SERVER_URL", "https://github.com"
-    ).rstrip("/")
-    run_id = self._env.get("GITHUB_RUN_ID", "")
+    server_url = resolve_server_url(env=self._env, tokens=(self._token,))
+    run_id = (self._env.get("GITHUB_RUN_ID") or "").strip()
     artifacts_url = (
         f"{server_url}/{self._repo}/actions/runs/{run_id}#artifacts"
         if run_id
@@ -534,9 +577,15 @@ class GitHubRepoHost(RepoHost):
         f"{self._api_url}/repos/{self._repo}/pulls/{self._pr_number}/comments"
         f"/{comment_id}/replies"
     )
-    session = self._session or requests
     payload = {"body": truncate_comment_body(body)}
-    resp = session.post(url, headers=self._headers(), json=payload, timeout=20)
+    with self._open_session() as session:
+      resp = session.post(
+          url,
+          headers=self._headers(),
+          json=payload,
+          timeout=20,
+          allow_redirects=False,
+      )
     self._check_response(resp, f"reply to comment {comment_id}")
     data = parse_json(resp, f"reply to comment {comment_id}", (self._token,))
     return self._comment_from_payload(
@@ -565,46 +614,48 @@ class GitHubRepoHost(RepoHost):
         f"{self._api_url}/repos/{self._repo}/issues/{self._pr_number}/comments"
         "?per_page=100"
     )
-    issue_comments = self._get_pages(
-        comments_url, "issue comments for sticky summary"
-    )
-    for item in issue_comments:
-      if (
-          isinstance(item, dict)
-          and is_bot_comment(item)
-          and str(item.get("body") or "")
-          .lstrip()
-          .startswith(STICKY_SUMMARY_MARKER)
-      ):
-        existing_id = str(item.get("id") or "")
-        break
+    with self._open_session() as session:
+      issue_comments = self._get_pages(
+          comments_url, "issue comments for sticky summary", session=session
+      )
+      for item in issue_comments:
+        if (
+            isinstance(item, dict)
+            and is_bot_comment(item)
+            and str(item.get("body") or "")
+            .lstrip()
+            .startswith(STICKY_SUMMARY_MARKER)
+        ):
+          existing_id = str(item.get("id") or "")
+          break
 
-    session = self._session or requests
-    if existing_id:
-      patch_url = (
-          f"{self._api_url}/repos/{self._repo}/issues/comments/{existing_id}"
-      )
-      resp = session.patch(
-          patch_url,
-          headers=self._headers(),
-          json={"body": truncated_body},
-          timeout=20,
-      )
-      self._check_response(
-          resp, f"updating sticky summary comment {existing_id}"
-      )
-    else:
-      post_url = (
-          f"{self._api_url}/repos/{self._repo}"
-          f"/issues/{self._pr_number}/comments"
-      )
-      resp = session.post(
-          post_url,
-          headers=self._headers(),
-          json={"body": truncated_body},
-          timeout=20,
-      )
-      self._check_response(resp, "creating sticky summary comment")
+      if existing_id:
+        patch_url = (
+            f"{self._api_url}/repos/{self._repo}/issues/comments/{existing_id}"
+        )
+        resp = session.patch(
+            patch_url,
+            headers=self._headers(),
+            json={"body": truncated_body},
+            timeout=20,
+            allow_redirects=False,
+        )
+        self._check_response(
+            resp, f"updating sticky summary comment {existing_id}"
+        )
+      else:
+        post_url = (
+            f"{self._api_url}/repos/{self._repo}"
+            f"/issues/{self._pr_number}/comments"
+        )
+        resp = session.post(
+            post_url,
+            headers=self._headers(),
+            json={"body": truncated_body},
+            timeout=20,
+            allow_redirects=False,
+        )
+        self._check_response(resp, "creating sticky summary comment")
 
     data = parse_json(resp, "sticky summary comment", (self._token,))
     return self._comment_from_payload(
@@ -631,8 +682,14 @@ class GitHubRepoHost(RepoHost):
       payload["target_url"] = gate.target_url
 
     url = f"{self._api_url}/repos/{self._repo}/statuses/{self._head_sha}"
-    session = self._session or requests
-    resp = session.post(url, headers=self._headers(), json=payload, timeout=20)
+    with self._open_session() as session:
+      resp = session.post(
+          url,
+          headers=self._headers(),
+          json=payload,
+          timeout=20,
+          allow_redirects=False,
+      )
     self._check_response(resp, f"security gate on {self._head_sha}")
 
   def emit_ci_outputs(self, outputs: Mapping[str, str]) -> None:
@@ -673,17 +730,27 @@ class GitHubRepoHost(RepoHost):
         f"{self._api_url}/repos/{self._repo}/pulls/comments/{comment_id}"
         "/reactions"
     )
-    session = self._session or requests
     payload = {"content": reaction}
-    resp = session.post(url, headers=self._headers(), json=payload, timeout=20)
-    if resp.status_code == 404:
-      issue_url = (
-          f"{self._api_url}/repos/{self._repo}/issues/comments/{comment_id}"
-          "/reactions"
-      )
+    with self._open_session() as session:
       resp = session.post(
-          issue_url, headers=self._headers(), json=payload, timeout=20
+          url,
+          headers=self._headers(),
+          json=payload,
+          timeout=20,
+          allow_redirects=False,
       )
+      if resp.status_code == 404:
+        issue_url = (
+            f"{self._api_url}/repos/{self._repo}/issues/comments/{comment_id}"
+            "/reactions"
+        )
+        resp = session.post(
+            issue_url,
+            headers=self._headers(),
+            json=payload,
+            timeout=20,
+            allow_redirects=False,
+        )
     self._check_response(
         resp, f"reaction {reaction!r} on comment {comment_id}"
     )

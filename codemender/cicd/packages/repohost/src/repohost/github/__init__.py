@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
 
 """GitHub repository hosting platform integration."""
 
@@ -42,8 +43,11 @@ from repohost.github.branches import (
 )
 from repohost.github.client import (
     GITHUB_API_URL,
+    GITHUB_CA_BUNDLE_ENV_VARS,
+    GITHUB_SERVER_URL,
     MAX_COMMENT_BODY_CHARS,
     ReviewResult,
+    create_github_session,
     create_review_with_suggestions,
     delete_codemender_review_comments,
     delete_review_comment,
@@ -51,6 +55,9 @@ from repohost.github.client import (
     post_or_update_sticky_comment,
     post_patch_comment,
     reply_to_comment,
+    resolve_api_url,
+    resolve_ca_bundle,
+    resolve_server_url,
     retry_on_exception,
     truncate_comment_body,
 )

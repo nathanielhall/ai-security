@@ -29,9 +29,11 @@ dependencies = [
 
 [project.optional-dependencies]
 github = [
+    "certifi>=2023.5.7",
     "requests>=2.31.0,<3",
 ]
 gitlab = [
+    "certifi>=2023.5.7",
     "requests>=2.31.0,<3",
 ]
 

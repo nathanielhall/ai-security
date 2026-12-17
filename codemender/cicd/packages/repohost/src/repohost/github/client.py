@@ -16,7 +16,11 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0001
 
 """GitHub REST API client and PR comment formatters for CodeMender.
@@ -28,16 +32,22 @@ Public entry points are at the top of this module; internal HTTP and Markdown
 helpers follow below.
 """
 
+import contextlib
 import dataclasses
 import functools
 import io
+import ipaddress
 import logging
+import os
 import re
+import socket
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+import urllib.parse
 import zipfile
 
 from codemender.sarif import SarifDocument
+from repohost import rest
 from repohost.formatting import (
     FINDING_TAG_RE,
     STICKY_SUMMARY_MARKER,
@@ -47,13 +57,44 @@ from repohost.formatting import (
     sanitize_line,
     truncate_markdown_comment,
 )
+from repohost.models import (
+    RepoHostAuthError,
+    RepoHostError,
+    RepoHostRateLimitError,
+)
 import requests
 
 logger = logging.getLogger("codemender-github-actions")
 
 GITHUB_API_URL = "https://api.github.com"
+GITHUB_SERVER_URL = "https://github.com"
+GITHUB_CA_BUNDLE_ENV_VARS: Tuple[str, ...] = (
+    "CODEMENDER_GITHUB_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+)
 
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
 _MAX_ARTIFACT_FILE_BYTES = 20 * 1024 * 1024
+MAX_ARTIFACT_ZIP_BYTES = 50 * 1024 * 1024  # 52,428,800 bytes compressed cap.
+_ARTIFACT_STREAM_CHUNK_BYTES = 64 * 1024
+_ARTIFACT_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_BLOCKED_REDIRECT_V4 = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+)
+_BLOCKED_REDIRECT_V6 = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fe80::/10"),
+)
+_BLOCKED_REDIRECT_HOSTNAMES = frozenset({
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
+})
 
 # GitHub rejects issue/review comment bodies longer than this.
 MAX_COMMENT_BODY_CHARS = 65536
@@ -108,6 +149,183 @@ class GitHubRateLimitError(GitHubClientError):
   """Raised when GitHub API rate limits are exceeded (403/429)."""
 
 
+def _is_non_empty_env_value(value: Any) -> bool:
+  """Returns True when an environment variable value is set and non-blank."""
+  if value is None:
+    return False
+  if isinstance(value, str):
+    return bool(value.strip())
+  return True
+
+
+def _select_ca_bundle_with_source(
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[str], Optional[Any]]:
+  """Returns `(env_var_name, raw_value)` for the highest-precedence CA var."""
+  environ = os.environ if env is None else env
+  for var_name in GITHUB_CA_BUNDLE_ENV_VARS:
+    value = environ.get(var_name)
+    if _is_non_empty_env_value(value):
+      return var_name, value
+  return None, None
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def resolve_server_url(
+    server_url: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    tokens: Sequence[str] = (),
+) -> str:
+  """Resolves and validates the GitHub web server URL at call time.
+
+  Args:
+    server_url: Explicit server URL override. When provided (including empty or
+      whitespace strings), it is validated fail-closed without fallback.
+    env: Optional environment mapping overriding `os.environ`.
+    tokens: Secret tokens to scrub from error messages.
+
+  Returns:
+    Normalized `https://` GitHub server URL without trailing slashes.
+
+  Raises:
+    RepoHostError: If an explicit or configured `GITHUB_SERVER_URL` is invalid
+      or does not use `https://`.
+  """
+  if server_url is not None:
+    return rest.validate_https_url(
+        server_url, label="GitHub server URL", tokens=tokens
+    )
+  environ = os.environ if env is None else env
+  raw_server = environ.get("GITHUB_SERVER_URL")
+  if _is_non_empty_env_value(raw_server):
+    return rest.validate_https_url(
+        raw_server,  # type: ignore[arg-type]
+        label="GitHub server URL",
+        tokens=tokens,
+    )
+  return GITHUB_SERVER_URL
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def resolve_api_url(
+    api_url: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    tokens: Sequence[str] = (),
+) -> str:
+  """Resolves and validates the GitHub REST API base URL at call time.
+
+  Precedence when `api_url` is `None`:
+    1. `GITHUB_API_URL` if set and non-empty after trimming.
+    2. Derived from `GITHUB_SERVER_URL` if set and non-empty after trimming:
+       `https://api.github.com` when the normalized host is `github.com`
+       (default port 443, empty path), or `<normalized_server_url>/api/v3`.
+    3. Default `https://api.github.com`.
+
+  Args:
+    api_url: Explicit API base URL override. When provided (including empty or
+      whitespace strings), it is validated fail-closed without fallback.
+    env: Optional environment mapping overriding `os.environ`.
+    tokens: Secret tokens to scrub from error messages.
+
+  Returns:
+    Normalized `https://` GitHub API base URL without trailing slashes.
+
+  Raises:
+    RepoHostError: If the explicit or resolved URL is invalid or non-HTTPS.
+  """
+  if api_url is not None:
+    return rest.validate_https_url(
+        api_url, label="GitHub API URL", tokens=tokens
+    )
+  environ = os.environ if env is None else env
+  raw_api = environ.get("GITHUB_API_URL")
+  if _is_non_empty_env_value(raw_api):
+    return rest.validate_https_url(
+        raw_api,  # type: ignore[arg-type]
+        label="GitHub API URL",
+        tokens=tokens,
+    )
+  raw_server = environ.get("GITHUB_SERVER_URL")
+  if _is_non_empty_env_value(raw_server):
+    normalized_server = rest.validate_https_url(
+        raw_server,  # type: ignore[arg-type]
+        label="GitHub server URL",
+        tokens=tokens,
+    )
+    parsed = urllib.parse.urlsplit(normalized_server)
+    effective_port = 443 if parsed.port is None else parsed.port
+    if (
+        (parsed.hostname or "").lower() == "github.com"
+        and effective_port == 443
+        and not parsed.path
+    ):
+      return GITHUB_API_URL
+    return f"{normalized_server}/api/v3"
+  return GITHUB_API_URL
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+def resolve_ca_bundle(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+  """Selects the highest-precedence non-empty runner-host CA bundle env var.
+
+  Inspects `GITHUB_CA_BUNDLE_ENV_VARS` in strict order without reading or
+  modifying `NODE_EXTRA_CA_CERTS`. The raw value is returned so downstream
+  validation still rejects control characters and invalid strings without
+  falling through to lower-precedence variables.
+
+  Args:
+    env: Optional environment mapping overriding `os.environ`.
+
+  Returns:
+    Raw value of the first non-empty CA bundle variable, or `None` if unset.
+  """
+  _, value = _select_ca_bundle_with_source(env=env)
+  return value
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+def create_github_session(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    ca_bundle: str | os.PathLike[str] | None = None,
+) -> requests.Session:
+  """Creates a verified `requests.Session` using runner-host CA precedence.
+
+  When `ca_bundle` is `None`, resolves the highest-precedence non-empty entry
+  from `GITHUB_CA_BUNDLE_ENV_VARS` and passes it to `rest.create_session()`
+  without falling through on invalid values.
+
+  Args:
+    env: Optional environment mapping overriding `os.environ`.
+    ca_bundle: Optional explicit CA bundle path override.
+
+  Returns:
+    A configured `requests.Session` appending any custom CA onto `certifi`.
+
+  Raises:
+    RepoHostError: If the selected or explicit CA bundle is invalid.
+  """
+  source_var: Optional[str] = None
+  selected: Any = ca_bundle
+  if selected is None:
+    source_var, selected = _select_ca_bundle_with_source(env=env)
+  try:
+    return rest.create_session(ca_bundle=selected, env=env)
+  except RepoHostError as error:
+    if source_var is not None:
+      raise RepoHostError(f"Invalid {source_var}: {error}") from error
+    raise
+
+
 def is_bot_comment(comment: Optional[Mapping[str, Any]]) -> bool:
   """Returns True if `comment` was authored by a GitHub bot."""
   if not isinstance(comment, Mapping):
@@ -117,48 +335,82 @@ def is_bot_comment(comment: Optional[Mapping[str, Any]]) -> bool:
 
 
 def post_or_update_sticky_comment(
-    token: str, repo: str, pr_number: int, body: str
+    token: str,
+    repo: str,
+    pr_number: int,
+    body: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> Optional[str]:
-  """Posts or updates the CodeMender PR comment. Never raises.
+  """Posts or updates the CodeMender PR comment.
+
+  Configuration and validation errors (such as an invalid/non-HTTPS API URL or
+  an invalid custom CA bundle) fail closed by raising `GitHubClientError`
+  without retrying. Runtime HTTP and transport failures are logged and return
+  `None`.
 
   Args:
     token: GitHub token with `pull-requests: write`.
     repo: Repository in `owner/name` form (e.g. `$GITHUB_REPOSITORY`).
     pr_number: Pull request number.
     body: Markdown body. Truncated to GitHub's limit if needed.
+    api_url: Optional explicit GitHub API base URL override.
 
   Returns:
     The comment's HTML URL, or None if posting failed (failure is logged).
+
+  Raises:
+    GitHubClientError: If endpoint resolution or TLS CA configuration fails.
   """
-  try:
-    return _post_or_update_sticky_comment_api(token, repo, pr_number, body)
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Failed to post CodeMender comment on PR #%d: %s", pr_number, e)
-    return None
+  base_url = _resolve_api_url_client(api_url, token)
+  with _open_github_session_client() as session:
+    try:
+      return _post_or_update_sticky_comment_api(
+          token, repo, pr_number, body, api_url=base_url, session=session
+      )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logger.warning(
+          "Failed to post CodeMender comment on PR #%d: %s",
+          pr_number,
+          rest.scrub(str(e), (token,)),
+      )
+      return None
 
 
-def delete_review_comment(repo: str, comment_id: int, token: str) -> bool:
+def delete_review_comment(
+    repo: str,
+    comment_id: int,
+    token: str,
+    *,
+    api_url: Optional[str] = None,
+) -> bool:
   """Deletes a single PR review comment (`DELETE /repos/{repo}/pulls/comments/{comment_id}`).
 
   Args:
     repo: Repository in `owner/name` form.
     comment_id: Positive review comment ID to delete.
     token: GitHub token with `pull-requests: write`.
+    api_url: Optional explicit GitHub API base URL override.
 
   Returns:
     `True` if the comment was deleted or already absent (`404`), `False` otherwise.
   """
   if not _positive_id(comment_id):
     return False
+  base_url = _resolve_api_url_client(api_url, token)
   return _delete(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/comments/{comment_id}",
+      f"{base_url}/repos/{repo}/pulls/comments/{comment_id}",
       token,
       f"review comment {comment_id} in {repo}",
   )
 
 
 def delete_codemender_review_comments(
-    repo: str, pr_number: int, token: str
+    repo: str,
+    pr_number: int,
+    token: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> Optional[int]:
   """Deletes all existing bot-authored CodeMender review comments on the PR.
 
@@ -172,15 +424,18 @@ def delete_codemender_review_comments(
     repo: Repository in `owner/name` form.
     pr_number: Pull request number.
     token: GitHub token with `pull-requests: write`.
+    api_url: Optional explicit GitHub API base URL override.
 
   Returns:
     Number of review comments deleted, or `None` if listing or any deletion
     failed.
   """
+  base_url = _resolve_api_url_client(api_url, token)
   comments = _get_pages(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}/comments?per_page=100",
+      f"{base_url}/repos/{repo}/pulls/{pr_number}/comments?per_page=100",
       token,
       f"the review comments of PR #{pr_number}",
+      api_url=base_url,
   )
   if comments is None:
     return None
@@ -219,7 +474,7 @@ def delete_codemender_review_comments(
   deleted = 0
   all_ok = True
   for cid in (*reply_ids, *root_ids):
-    if delete_review_comment(repo, cid, token):
+    if delete_review_comment(repo, cid, token, api_url=base_url):
       deleted += 1
     else:
       all_ok = False
@@ -227,7 +482,11 @@ def delete_codemender_review_comments(
 
 
 def get_pr_diff_line_ranges(
-    repo: str, pr_number: int, token: str
+    repo: str,
+    pr_number: int,
+    token: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> Optional[Dict[str, Set[int]]]:
   """Maps each file in the PR diff to the set of 1-based RIGHT-side line numbers.
 
@@ -235,15 +494,18 @@ def get_pr_diff_line_ranges(
     repo: Repository in `owner/name` form.
     pr_number: Pull request number.
     token: GitHub token with `pull-requests: read`.
+    api_url: Optional explicit GitHub API base URL override.
 
   Returns:
     Mapping of repo-relative file path to 1-based RIGHT-side line numbers in the
     PR diff hunks, or `None` if the API request failed.
   """
+  base_url = _resolve_api_url_client(api_url, token)
   files = _get_pages(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}/files?per_page=100",
+      f"{base_url}/repos/{repo}/pulls/{pr_number}/files?per_page=100",
       token,
       f"the files of PR #{pr_number}",
+      api_url=base_url,
   )
   if files is None:
     return None
@@ -273,6 +535,7 @@ def create_review_with_suggestions(
     tag: str,
     *,
     notes: Sequence[str] = (),
+    api_url: Optional[str] = None,
 ) -> ReviewResult:
   """Posts a fix as a PR review containing one-click suggestion comments.
 
@@ -339,8 +602,9 @@ def create_review_with_suggestions(
   if head_sha:
     payload["commit_id"] = head_sha
 
+  base_url = _resolve_api_url_client(api_url, token)
   result, response = _post(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}/reviews",
+      f"{base_url}/repos/{repo}/pulls/{pr_number}/reviews",
       token,
       payload,
       f"a review of {len(hunks)} suggestion(s) on PR #{pr_number}",
@@ -350,7 +614,9 @@ def create_review_with_suggestions(
   review_id = _positive_id(response.get("id"))
   return dataclasses.replace(
       result,
-      comment_id=_first_review_comment_id(repo, pr_number, token, review_id),
+      comment_id=_first_review_comment_id(
+          repo, pr_number, token, review_id, api_url=base_url
+      ),
   )
 
 
@@ -362,6 +628,8 @@ def post_patch_comment(
     path: str,
     line: int,
     body: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> ReviewResult:
   """Posts a fallback patch comment on `path:line`, falling back to file-level on 422.
 
@@ -373,11 +641,13 @@ def post_patch_comment(
     path: Repo-relative file path to attach the review comment to.
     line: 1-based RIGHT-side line number (or `<= 0` to post directly on the file).
     body: Markdown comment body.
+    api_url: Optional explicit GitHub API base URL override.
 
   Returns:
     `ReviewResult` with the posted comment's URL, status, and comment ID.
   """
-  url = f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}/comments"
+  base_url = _resolve_api_url_client(api_url, token)
+  url = f"{base_url}/repos/{repo}/pulls/{pr_number}/comments"
   base: Dict[str, Any] = {"body": truncate_comment_body(body), "path": path}
   if head_sha:
     base["commit_id"] = head_sha
@@ -400,7 +670,13 @@ def post_patch_comment(
 
 
 def reply_to_comment(
-    repo: str, pr_number: int, token: str, comment_id: int, body: str
+    repo: str,
+    pr_number: int,
+    token: str,
+    comment_id: int,
+    body: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> ReviewResult:
   """Replies to a review comment thread.
 
@@ -410,14 +686,16 @@ def reply_to_comment(
     token: GitHub token with `pull-requests: write`.
     comment_id: ID of the top-level review comment to reply to.
     body: Markdown reply body.
+    api_url: Optional explicit GitHub API base URL override.
 
   Returns:
     `ReviewResult` indicating whether the reply succeeded.
   """
   if not _positive_id(comment_id):
     return ReviewResult(ok=False)
+  base_url = _resolve_api_url_client(api_url, token)
   result, response = _post(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}/comments/{comment_id}/replies",
+      f"{base_url}/repos/{repo}/pulls/{pr_number}/comments/{comment_id}/replies",
       token,
       {"body": truncate_comment_body(body)},
       f"a reply to review comment {comment_id} on PR #{pr_number}",
@@ -426,13 +704,19 @@ def reply_to_comment(
 
 
 def update_review_comment(
-    repo: str, comment_id: int, token: str, body: str
+    repo: str,
+    comment_id: int,
+    token: str,
+    body: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> ReviewResult:
   """Updates an existing PR review comment in place (`PATCH`)."""
   if not _positive_id(comment_id):
     return ReviewResult(ok=False)
+  base_url = _resolve_api_url_client(api_url, token)
   result, response = _post(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/comments/{comment_id}",
+      f"{base_url}/repos/{repo}/pulls/comments/{comment_id}",
       token,
       {"body": truncate_comment_body(body)},
       f"an update to review comment {comment_id}",
@@ -442,13 +726,19 @@ def update_review_comment(
 
 
 def react_to_review_comment(
-    repo: str, comment_id: int, token: str, content: str = "eyes"
+    repo: str,
+    comment_id: int,
+    token: str,
+    content: str = "eyes",
+    *,
+    api_url: Optional[str] = None,
 ) -> bool:
   """Adds a reaction (default: `eyes`) to a PR review comment."""
   if not _positive_id(comment_id):
     return False
+  base_url = _resolve_api_url_client(api_url, token)
   result, _ = _post(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/comments/{comment_id}/reactions",
+      f"{base_url}/repos/{repo}/pulls/comments/{comment_id}/reactions",
       token,
       {"content": content},
       f"a {content!r} reaction to review comment {comment_id}",
@@ -457,13 +747,18 @@ def react_to_review_comment(
 
 
 def get_review_comment(
-    repo: str, comment_id: int, token: str
+    repo: str,
+    comment_id: int,
+    token: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
   """Fetches a single PR review comment by ID, or `None` if unavailable."""
   if not _positive_id(comment_id):
     return None
+  base_url = _resolve_api_url_client(api_url, token)
   data = _get_object(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/comments/{comment_id}",
+      f"{base_url}/repos/{repo}/pulls/comments/{comment_id}",
       token,
       f"review comment {comment_id}",
   )
@@ -471,13 +766,19 @@ def get_review_comment(
 
 
 def list_verify_comments(
-    repo: str, pr_number: int, token: str
+    repo: str,
+    pr_number: int,
+    token: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> Optional[List[VerifyComment]]:
   """Lists existing bot verification comments on the PR."""
+  base_url = _resolve_api_url_client(api_url, token)
   comments = _get_pages(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}/comments?per_page=100",
+      f"{base_url}/repos/{repo}/pulls/{pr_number}/comments?per_page=100",
       token,
       f"the review comments of PR #{pr_number}",
+      api_url=base_url,
   )
   if comments is None:
     return None
@@ -505,11 +806,16 @@ def list_verify_comments(
 
 
 def has_other_active_verify_runs(
-    repo: str, token: str, current_run_id: str
+    repo: str,
+    token: str,
+    current_run_id: str,
+    *,
+    api_url: Optional[str] = None,
 ) -> bool:
   """Returns True if another `pull_request_review_comment` workflow run is active."""
+  base_url = _resolve_api_url_client(api_url, token)
   data = _get_object(
-      f"{GITHUB_API_URL}/repos/{repo}/actions/runs"
+      f"{base_url}/repos/{repo}/actions/runs"
       "?event=pull_request_review_comment&per_page=20",
       token,
       f"active verify workflow runs for {repo}",
@@ -526,12 +832,20 @@ def has_other_active_verify_runs(
   )
 
 
-def get_sticky_comment_body(repo: str, pr_number: int, token: str) -> str:
+def get_sticky_comment_body(
+    repo: str,
+    pr_number: int,
+    token: str,
+    *,
+    api_url: Optional[str] = None,
+) -> str:
   """Returns the body of CodeMender's sticky summary comment on the PR, or ''."""
+  base_url = _resolve_api_url_client(api_url, token)
   comments = _get_pages(
-      f"{GITHUB_API_URL}/repos/{repo}/issues/{pr_number}/comments?per_page=100",
+      f"{base_url}/repos/{repo}/issues/{pr_number}/comments?per_page=100",
       token,
       f"the issue comments of PR #{pr_number}",
+      api_url=base_url,
   )
   for comment in comments or ():
     if is_bot_comment(comment) and STICKY_SUMMARY_MARKER in str(
@@ -541,30 +855,31 @@ def get_sticky_comment_body(repo: str, pr_number: int, token: str) -> str:
   return ""
 
 
-def _check_client_response(resp: requests.Response, context: str) -> None:
+def _check_client_response(
+    resp: requests.Response,
+    context: str,
+    tokens: Sequence[str] = (),
+) -> None:
+  safe_context = rest.scrub(context, tokens)
+  safe_text = rest.scrub(resp.text or "", tokens)
   if resp.status_code == 401:
     raise GitHubAuthError(
-        f"GitHub API authentication failed for {context}: {resp.text}"
+        f"GitHub API authentication failed for {safe_context}: {safe_text}"
     )
-  is_rate_limit = resp.status_code == 429 or (
-      resp.status_code == 403
-      and (
-          (resp.headers or {}).get("x-ratelimit-remaining") == "0"
-          or any(
-              m in (resp.text or "").lower()
-              for m in ("rate limit", "abuse detection")
-          )
-      )
-  )
-  if is_rate_limit:
+  if rest.is_rate_limit(resp):
     raise GitHubRateLimitError(
-        f"GitHub API rate limit exceeded for {context}: {resp.text}"
+        f"GitHub API rate limit exceeded for {safe_context}: {safe_text}"
     )
   if resp.status_code == 404:
     return
+  if 300 <= resp.status_code < 400:
+    raise GitHubClientError(
+        f"GitHub API unexpected redirect ({resp.status_code}) for "
+        f"{safe_context}: {safe_text}"
+    )
   if resp.status_code >= 400:
     raise GitHubClientError(
-        f"GitHub API error {resp.status_code} for {context}: {resp.text}"
+        f"GitHub API error {resp.status_code} for {safe_context}: {safe_text}"
     )
 
 
@@ -575,22 +890,31 @@ def _fetch_finding_sarif_with_session(
     token: str,
     finding_id: str,
     *,
-    api_url: str = GITHUB_API_URL,
+    api_url: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
-  base_url = api_url.rstrip("/")
+  base_url = _resolve_api_url_client(api_url, token, env=env)
   headers = _headers(token)
   url = (
       f"{base_url}/repos/{repo}/actions/artifacts"
       f"?name=codemender-report-pr-{pr_number}&per_page=30"
   )
   try:
-    resp = sess.get(url, headers=headers, timeout=_REQUEST_TIMEOUT_SECONDS)
+    resp = sess.get(
+        url,
+        headers=headers,
+        timeout=_REQUEST_TIMEOUT_SECONDS,
+        allow_redirects=False,
+    )
   except requests.RequestException as e:
     raise GitHubClientError(
-        f"Failed to query GitHub Actions artifacts for PR #{pr_number}: {e}"
+        f"Failed to query GitHub Actions artifacts for PR #{pr_number}: "
+        f"{rest.scrub(str(e), (token,))}"
     ) from e
 
-  _check_client_response(resp, f"artifacts for PR #{pr_number}")
+  _check_client_response(
+      resp, f"artifacts for PR #{pr_number}", tokens=(token,)
+  )
   if resp.status_code == 404:
     return None
 
@@ -600,7 +924,7 @@ def _fetch_finding_sarif_with_session(
     logger.warning(
         "Invalid JSON response querying artifacts for PR #%d: %s",
         pr_number,
-        e,
+        rest.scrub(str(e), (token,)),
     )
     return None
 
@@ -620,22 +944,14 @@ def _fetch_finding_sarif_with_session(
   for artifact in candidates:
     art_id = artifact["id"]
     zip_url = f"{base_url}/repos/{repo}/actions/artifacts/{art_id}/zip"
-    try:
-      zip_resp = sess.get(
-          zip_url, headers=headers, timeout=_REQUEST_TIMEOUT_SECONDS
-      )
-    except requests.RequestException as e:
-      logger.warning("Failed to download artifact %s: %s", art_id, e)
-      continue
-
-    _check_client_response(zip_resp, f"artifact {art_id} zip")
-    if zip_resp.status_code == 404:
-      continue
-    if not zip_resp.content:
+    zip_bytes = _download_artifact_zip(
+        sess, zip_url, headers, art_id, token=token, env=env
+    )
+    if not zip_bytes:
       continue
 
     try:
-      with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+      with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         sarif_names = sorted(
             (n for n in zf.namelist() if n.endswith(".sarif")),
             key=lambda n: (0 if n.startswith("findings/") else 1, n),
@@ -655,24 +971,23 @@ def _fetch_finding_sarif_with_session(
   return None
 
 
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0010
 def fetch_finding_sarif_from_artifact(
     repo: str,
     pr_number: int,
     token: str,
     finding_id: str,
     *,
-    api_url: str = GITHUB_API_URL,
+    api_url: Optional[str] = None,
     session: Optional[requests.Session] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
-  """Downloads the PR's scan artifact and returns 1-result SARIF for finding.
-  """
-  if session is not None:
+  """Downloads the PR's scan artifact and returns 1-result SARIF for finding."""
+  base_url = _resolve_api_url_client(api_url, token, env=env)
+  with _open_github_session_client(session, env=env) as s:
     return _fetch_finding_sarif_with_session(
-        session, repo, pr_number, token, finding_id, api_url=api_url
-    )
-  with requests.Session() as s:
-    return _fetch_finding_sarif_with_session(
-        s, repo, pr_number, token, finding_id, api_url=api_url
+        s, repo, pr_number, token, finding_id, api_url=base_url, env=env
     )
 
 
@@ -707,6 +1022,8 @@ def retry_on_exception(
     max_tries: int = 3,
     initial_delay: float = 2.0,
     backoff_factor: float = 2.0,
+    *,
+    non_retryable: Tuple[type[BaseException], ...] = (),
 ) -> Callable:
   """Retries a function with exponential backoff when an exception occurs."""
 
@@ -718,7 +1035,9 @@ def retry_on_exception(
         try:
           return func(*args, **kwargs)
         except Exception as e:  # pylint: disable=broad-exception-caught
-          if attempt == max_tries:
+          if (non_retryable and isinstance(e, non_retryable)) or (
+              attempt == max_tries
+          ):
             raise
           logger.warning(
               "Attempt %d failed for %s: %s. Retrying in %s seconds...",
@@ -742,6 +1061,407 @@ class _RetryableHTTPError(Exception):
     self.status = status
 
 
+def _map_repo_host_error(error: RepoHostError) -> GitHubClientError:
+  if isinstance(error, RepoHostAuthError):
+    return GitHubAuthError(str(error))
+  if isinstance(error, RepoHostRateLimitError):
+    return GitHubRateLimitError(str(error))
+  return GitHubClientError(str(error))
+
+
+def _resolve_api_url_client(
+    api_url: Optional[str],
+    token: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+  try:
+    return resolve_api_url(api_url, env=env, tokens=(token,))
+  except RepoHostError as error:
+    raise _map_repo_host_error(error) from error
+
+
+@contextlib.contextmanager
+def _open_github_session_client(
+    session: Optional[requests.Session] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Iterator[requests.Session]:
+  if session is not None:
+    yield session
+    return
+  try:
+    created = create_github_session(env=env)
+  except RepoHostError as error:
+    raise _map_repo_host_error(error) from error
+  with created as managed:
+    yield managed
+
+
+def _has_control_chars(value: str) -> bool:
+  return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _get_header(resp: Any, name: str) -> Optional[str]:
+  headers = getattr(resp, "headers", None)
+  if not isinstance(headers, Mapping):
+    return None
+  target = name.lower()
+  for key, value in headers.items():
+    if str(key).lower() == target and value is not None:
+      return str(value)
+  return None
+
+
+def _strip_query_for_error(url: str, tokens: Sequence[str] = ()) -> str:
+  """Redacts tokens, userinfo, query strings, and fragments for error logs."""
+  try:
+    parsed = urllib.parse.urlsplit(url)
+  except ValueError:
+    return rest.scrub(url.split("?", 1)[0].split("#", 1)[0], tokens)
+  netloc = parsed.netloc
+  if "@" in netloc:
+    netloc = f"[REDACTED]@{netloc.rsplit('@', 1)[1]}"
+  redacted = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+  return rest.scrub(redacted, tokens)
+
+
+def _is_blocked_redirect_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+  if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+    ip = ip.ipv4_mapped
+  if isinstance(ip, ipaddress.IPv4Address):
+    return any(ip in network for network in _BLOCKED_REDIRECT_V4)
+  return any(ip in network for network in _BLOCKED_REDIRECT_V6)
+
+
+def _proxy_applies(
+    sess: Any,
+    target_url: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+  """Returns True if an HTTP/HTTPS proxy applies to `target_url` on `sess`."""
+  sess_proxies_raw = getattr(sess, "proxies", None)
+  sess_proxies: Dict[str, str] = (
+      {
+          str(k): str(v)
+          for k, v in sess_proxies_raw.items()
+          if v is not None and str(v).strip()
+      }
+      if isinstance(sess_proxies_raw, Mapping)
+      else {}
+  )
+  trust_env = getattr(sess, "trust_env", None)
+  if trust_env is not True and trust_env is not False:
+    # Real requests.Session sets trust_env to a bool (default True).
+    # Avoid treating MagicMock attributes as trust_env=True.
+    trust_env = False
+
+  no_proxy = sess_proxies.get("no_proxy") or sess_proxies.get("NO_PROXY")
+  merged: Dict[str, str] = {}
+  if trust_env:
+    if env is None:
+      merged.update(
+          requests.utils.get_environ_proxies(target_url, no_proxy=no_proxy)
+      )
+    else:
+      env_no_proxy = no_proxy or env.get("no_proxy") or env.get("NO_PROXY")
+      bypassed = bool(
+          env_no_proxy
+          and requests.utils.should_bypass_proxies(
+              target_url, no_proxy=env_no_proxy
+          )
+      )
+      if not bypassed:
+        for scheme in ("https", "http", "all"):
+          proxy_val = (
+              env.get(f"{scheme}_proxy")
+              or env.get(f"{scheme.upper()}_PROXY")
+              or ""
+          ).strip()
+          if proxy_val:
+            merged[scheme] = proxy_val
+
+  merged.update(sess_proxies)
+  effective_no_proxy = no_proxy
+  if not effective_no_proxy and trust_env:
+    environ = os.environ if env is None else env
+    effective_no_proxy = environ.get("no_proxy") or environ.get("NO_PROXY")
+  if effective_no_proxy and requests.utils.should_bypass_proxies(
+      target_url, no_proxy=effective_no_proxy
+  ):
+    return False
+  selected = requests.utils.select_proxy(target_url, merged)
+  return bool(selected and str(selected).strip())
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+def _validate_artifact_redirect_url(
+    location: Optional[str],
+    *,
+    sess: Any,
+    art_id: Any,
+    tokens: Sequence[str] = (),
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+  """Validates a single-hop artifact redirect URL and guards against SSRF."""
+  if not isinstance(location, str):
+    raise GitHubClientError(
+        f"Artifact {art_id} redirect is missing a valid Location header"
+    )
+  if _has_control_chars(location):
+    raise GitHubClientError(
+        f"Artifact {art_id} redirect URL must not contain control characters"
+    )
+  trimmed = location.strip()
+  if not trimmed:
+    raise GitHubClientError(
+        f"Artifact {art_id} redirect is missing a valid Location header"
+    )
+  if any(ch.isspace() for ch in trimmed):
+    raise GitHubClientError(
+        f"Artifact {art_id} redirect URL must not contain whitespace"
+    )
+  if "\\" in trimmed:
+    raise GitHubClientError(
+        f"Artifact {art_id} redirect URL must not contain backslashes"
+    )
+  if "#" in trimmed:
+    raise GitHubClientError(
+        f"Artifact {art_id} redirect URL must not contain a fragment"
+    )
+  safe_target = _strip_query_for_error(trimmed, tokens)
+  if not trimmed.lower().startswith("https://"):
+    raise GitHubClientError(
+        f"Refusing artifact {art_id} redirect without https:// scheme: "
+        f"{safe_target}"
+    )
+  try:
+    parsed = urllib.parse.urlsplit(trimmed)
+  except ValueError as error:
+    raise GitHubClientError(
+        f"Invalid artifact {art_id} redirect URL: "
+        f"{rest.scrub(str(error), tokens)}"
+    ) from error
+  # Reuse rest.validate_https_url on origin + path while keeping the signed
+  # query string intact and omitted from any error messages.
+  base_part = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+  try:
+    rest.validate_https_url(
+        base_part, label=f"artifact {art_id} redirect URL", tokens=tokens
+    )
+  except RepoHostError as error:
+    raise GitHubClientError(str(error)) from error
+
+  hostname = parsed.hostname or ""
+  if "%" in hostname:
+    raise GitHubClientError(
+        f"Refusing artifact {art_id} redirect URL with IPv6 zone identifier: "
+        f"{safe_target}"
+    )
+  host_label = hostname.lower().rstrip(".")
+  if (
+      not host_label
+      or host_label in _BLOCKED_REDIRECT_HOSTNAMES
+      or host_label.endswith(".localhost")
+  ):
+    raise GitHubClientError(
+        f"Refusing artifact {art_id} redirect to blocked host {hostname!r}"
+    )
+  try:
+    literal_ip = ipaddress.ip_address(hostname)
+  except ValueError:
+    port = parsed.port or 443
+    try:
+      addrinfos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as error:
+      if _proxy_applies(sess, trimmed, env=env):
+        return trimmed
+      raise GitHubClientError(
+          f"Failed to resolve artifact {art_id} redirect host {hostname!r}: "
+          f"{rest.scrub(str(error), tokens)}"
+      ) from error
+    except OSError as error:
+      raise GitHubClientError(
+          f"Failed to resolve artifact {art_id} redirect host {hostname!r}: "
+          f"{rest.scrub(str(error), tokens)}"
+      ) from error
+    if not addrinfos:
+      raise GitHubClientError(
+          f"Artifact {art_id} redirect host {hostname!r} resolved to no"
+          " addresses"
+      )
+    for info in addrinfos:
+      raw_ip = str(info[4][0]).split("%", 1)[0]
+      try:
+        resolved_ip = ipaddress.ip_address(raw_ip)
+      except ValueError as error:
+        raise GitHubClientError(
+            f"Artifact {art_id} redirect host {hostname!r} returned an invalid"
+            f" address: {raw_ip!r}"
+        ) from error
+      if _is_blocked_redirect_ip(resolved_ip):
+        raise GitHubClientError(
+            f"Refusing artifact {art_id} redirect to blocked address for host "
+            f"{hostname!r}"
+        )
+    return trimmed
+
+  if _is_blocked_redirect_ip(literal_ip):
+    raise GitHubClientError(
+        f"Refusing artifact {art_id} redirect to blocked address {hostname!r}"
+    )
+  return trimmed
+
+
+def _strip_redirect_credentials(
+    req: requests.PreparedRequest,
+) -> requests.PreparedRequest:
+  """Removes Authorization and Cookie headers from a prepared redirect hop.
+
+  Passed as `auth=` on the redirect `sess.get()` call so `requests` skips
+  `get_netrc_auth()`, overrides `session.auth`, and runs after
+  `prepare_headers()` and `prepare_cookies()` (dropping any `Set-Cookie`
+  stored from the initial `3xx` response or pre-existing session headers).
+  """
+  req.headers.pop("Authorization", None)
+  req.headers.pop("Cookie", None)
+  return req
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+def _read_bounded_response(
+    resp: Any,
+    *,
+    max_bytes: int,
+    context: str,
+    tokens: Sequence[str] = (),
+) -> bytes:
+  """Streams a response body up to `max_bytes`, aborting on overflow."""
+  safe_context = rest.scrub(context, tokens)
+  raw_length = _get_header(resp, "Content-Length")
+  if raw_length is not None:
+    try:
+      declared_length = int(raw_length.strip())
+    except ValueError:
+      declared_length = -1
+    if declared_length > max_bytes:
+      raise GitHubClientError(
+          f"Download exceeded maximum allowed size of {max_bytes} bytes for "
+          f"{safe_context} (Content-Length: {declared_length})"
+      )
+
+  chunks: List[bytes] = []
+  total = 0
+  for chunk in resp.iter_content(chunk_size=_ARTIFACT_STREAM_CHUNK_BYTES):
+    if not chunk:
+      continue
+    if total + len(chunk) > max_bytes:
+      raise GitHubClientError(
+          f"Download exceeded maximum allowed size of {max_bytes} bytes for "
+          f"{safe_context}"
+      )
+    chunks.append(chunk)
+    total += len(chunk)
+  return b"".join(chunks)
+
+
+def _close_response(resp: Any) -> None:
+  close_fn = getattr(resp, "close", None)
+  if callable(close_fn):
+    close_fn()
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+def _download_artifact_zip(
+    sess: Any,
+    zip_url: str,
+    headers: Mapping[str, str],
+    art_id: Any,
+    *,
+    token: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[bytes]:
+  """Downloads an artifact ZIP with at most one validated HTTPS redirect hop."""
+  tokens = (token,)
+  context = f"artifact {art_id} zip"
+  try:
+    resp = sess.get(
+        zip_url,
+        headers=headers,
+        timeout=_REQUEST_TIMEOUT_SECONDS,
+        allow_redirects=False,
+        stream=True,
+    )
+  except requests.RequestException as e:
+    logger.warning(
+        "Failed to download artifact %s: %s", art_id, rest.scrub(str(e), tokens)
+    )
+    return None
+
+  target_url: Optional[str] = None
+  try:
+    if resp.status_code in _ARTIFACT_REDIRECT_STATUSES:
+      location = _get_header(resp, "Location")
+      target_url = _validate_artifact_redirect_url(
+          location, sess=sess, art_id=art_id, tokens=tokens, env=env
+      )
+    elif 300 <= resp.status_code < 400:
+      raise GitHubClientError(
+          f"GitHub API unexpected redirect ({resp.status_code}) for {context}"
+      )
+    elif resp.status_code == 404:
+      return None
+    else:
+      _check_client_response(resp, context, tokens=tokens)
+      return _read_bounded_response(
+          resp,
+          max_bytes=MAX_ARTIFACT_ZIP_BYTES,
+          context=context,
+          tokens=tokens,
+      )
+  finally:
+    _close_response(resp)
+
+  try:
+    hop_resp = sess.get(
+        target_url,
+        headers={},
+        auth=_strip_redirect_credentials,
+        timeout=_REQUEST_TIMEOUT_SECONDS,
+        allow_redirects=False,
+        stream=True,
+    )
+  except requests.RequestException as e:
+    logger.warning(
+        "Failed to download redirected artifact %s from %s: %s",
+        art_id,
+        _strip_query_for_error(target_url, tokens),
+        rest.scrub(str(e), tokens),
+    )
+    return None
+
+  try:
+    if 300 <= hop_resp.status_code < 400:
+      raise GitHubClientError(
+          f"Refusing to follow chained redirect ({hop_resp.status_code}) for "
+          f"{context}"
+      )
+    if hop_resp.status_code == 404:
+      return None
+    _check_client_response(hop_resp, context, tokens=tokens)
+    return _read_bounded_response(
+        hop_resp,
+        max_bytes=MAX_ARTIFACT_ZIP_BYTES,
+        context=context,
+        tokens=tokens,
+    )
+  finally:
+    _close_response(hop_resp)
+
+
 def _headers(token: str) -> Dict[str, str]:
   return {
       "Authorization": f"Bearer {token}",
@@ -750,27 +1470,37 @@ def _headers(token: str) -> Dict[str, str]:
   }
 
 
-def _raise_if_retryable(resp: Any) -> None:
+def _raise_if_retryable(resp: Any, tokens: Sequence[str] = ()) -> None:
   status = resp.status_code
-  if status >= 500 or status == 429:
-    raise _RetryableHTTPError(status, str(getattr(resp, "text", ""))[:300])
-  if status == 403:
-    headers = getattr(resp, "headers", None) or {}
-    text = str(getattr(resp, "text", ""))
-    if headers.get("x-ratelimit-remaining") == "0" or "rate limit" in text.lower():
-      raise _RetryableHTTPError(status, text[:300])
+  text = rest.scrub(str(getattr(resp, "text", "")), tokens)
+  if status >= 500 or rest.is_rate_limit(resp):
+    raise _RetryableHTTPError(status, text[:300])
 
 
-@retry_on_exception(max_tries=3, initial_delay=3, backoff_factor=2)
+@retry_on_exception(
+    max_tries=3,
+    initial_delay=3,
+    backoff_factor=2,
+    non_retryable=(GitHubClientError,),
+)
 def _post_with_retries(
-    url: str, token: str, payload: Dict[str, Any], method: str = "POST"
+    url: str,
+    token: str,
+    payload: Dict[str, Any],
+    method: str = "POST",
+    *,
+    session: Optional[requests.Session] = None,
 ) -> Any:
-  with requests.Session() as session:
-    fn = session.patch if method == "PATCH" else session.post
+  with _open_github_session_client(session) as active:
+    fn = active.patch if method == "PATCH" else active.post
     resp = fn(
-        url, headers=_headers(token), json=payload, timeout=_POST_TIMEOUT_SECONDS
+        url,
+        headers=_headers(token),
+        json=payload,
+        timeout=_POST_TIMEOUT_SECONDS,
+        allow_redirects=False,
     )
-  _raise_if_retryable(resp)
+  _raise_if_retryable(resp, (token,))
   return resp
 
 
@@ -781,14 +1511,17 @@ def _post(
     what: str,
     method: str = "POST",
 ) -> Tuple[ReviewResult, Dict[str, Any]]:
-  try:
-    resp = _post_with_retries(url, token, payload, method=method)
-  except _RetryableHTTPError as e:
-    logger.warning("Failed to post %s: %s", what, e)
-    return ReviewResult(ok=False, status=e.status), {}
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Failed to post %s: %s", what, e)
-    return ReviewResult(ok=False), {}
+  with _open_github_session_client() as session:
+    try:
+      resp = _post_with_retries(
+          url, token, payload, method=method, session=session
+      )
+    except _RetryableHTTPError as e:
+      logger.warning("Failed to post %s: %s", what, rest.scrub(str(e), (token,)))
+      return ReviewResult(ok=False, status=e.status), {}
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logger.warning("Failed to post %s: %s", what, rest.scrub(str(e), (token,)))
+      return ReviewResult(ok=False), {}
   status = resp.status_code
   if not 200 <= status < 300:
     logger.warning("Failed to post %s: HTTP %d", what, status)
@@ -802,20 +1535,23 @@ def _post(
   return ReviewResult(ok=True, url=str(data.get("html_url") or ""), status=status), data
 
 
-@retry_on_exception(max_tries=3, initial_delay=2, backoff_factor=2)
+@retry_on_exception(
+    max_tries=3,
+    initial_delay=2,
+    backoff_factor=2,
+    non_retryable=(GitHubClientError,),
+)
 def _get_with_retries(
     url: str, token: str, session: Optional[requests.Session] = None
 ) -> Any:
-  if session is not None:
-    resp = session.get(
-        url, headers=_headers(token), timeout=_REQUEST_TIMEOUT_SECONDS
+  with _open_github_session_client(session) as active:
+    resp = active.get(
+        url,
+        headers=_headers(token),
+        timeout=_REQUEST_TIMEOUT_SECONDS,
+        allow_redirects=False,
     )
-  else:
-    with requests.Session() as s:
-      resp = s.get(
-          url, headers=_headers(token), timeout=_REQUEST_TIMEOUT_SECONDS
-      )
-  _raise_if_retryable(resp)
+  _raise_if_retryable(resp, (token,))
   return resp
 
 
@@ -825,12 +1561,13 @@ def _get_object(
     what: str,
     session: Optional[requests.Session] = None,
 ) -> Optional[Any]:
-  try:
-    resp = _get_with_retries(url, token, session=session)
-    return resp.json() if 200 <= resp.status_code < 300 else None
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Failed to get %s: %s", what, e)
-    return None
+  with _open_github_session_client(session) as active:
+    try:
+      resp = _get_with_retries(url, token, session=active)
+      return resp.json() if 200 <= resp.status_code < 300 else None
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logger.warning("Failed to get %s: %s", what, rest.scrub(str(e), (token,)))
+      return None
 
 
 def _get_bytes(
@@ -839,103 +1576,176 @@ def _get_bytes(
     what: str,
     session: Optional[requests.Session] = None,
 ) -> Optional[bytes]:
-  try:
-    resp = _get_with_retries(url, token, session=session)
-    return bytes(resp.content) if 200 <= resp.status_code < 300 else None
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Failed to download %s: %s", what, e)
-    return None
-
-
-@retry_on_exception(max_tries=3, initial_delay=2, backoff_factor=2)
-def _get_pages_with_retries(url: str, token: str) -> Optional[List[Any]]:
-  items: List[Any] = []
-  next_url: Optional[str] = url
-  with requests.Session() as session:
-    for _ in range(_MAX_PAGES):
-      if not next_url:
-        return items
-      resp = session.get(
-          next_url, headers=_headers(token), timeout=_REQUEST_TIMEOUT_SECONDS
+  with _open_github_session_client(session) as active:
+    try:
+      resp = _get_with_retries(url, token, session=active)
+      return bytes(resp.content) if 200 <= resp.status_code < 300 else None
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logger.warning(
+          "Failed to download %s: %s", what, rest.scrub(str(e), (token,))
       )
-      _raise_if_retryable(resp)
-      if not 200 <= resp.status_code < 300:
-        return None
-      page = resp.json()
-      if not isinstance(page, list):
-        return None
-      items.extend(page)
-      next_url = ((resp.links or {}).get("next") or {}).get("url")
-  return None
+      return None
 
 
-def _get_pages(url: str, token: str, what: str) -> Optional[List[Any]]:
-  try:
-    return _get_pages_with_retries(url, token)
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Failed to get %s: %s", what, e)
-    return None
+@retry_on_exception(
+    max_tries=3,
+    initial_delay=2,
+    backoff_factor=2,
+    non_retryable=(GitHubClientError,),
+)
+def _get_pages_with_retries(
+    url: str,
+    token: str,
+    *,
+    api_url: Optional[str] = None,
+    what: str = "paginated GitHub endpoint",
+    session: Optional[requests.Session] = None,
+) -> List[Dict[str, Any]]:
+  base_url = _resolve_api_url_client(api_url, token)
+  with _open_github_session_client(session) as active:
+    try:
+      return rest.get_pages(
+          active,
+          url,
+          what,
+          api_url=base_url,
+          headers=_headers(token),
+          tokens=(token,),
+          host_name="GitHub",
+          max_pages=_MAX_PAGES,
+      )
+    except RepoHostRateLimitError as e:
+      raise _RetryableHTTPError(429, str(e)[:300]) from e
+    except RepoHostError as e:
+      if isinstance(e.__cause__, requests.RequestException) or (
+          "GitHub API error 5" in str(e)
+      ):
+        raise
+      raise _map_repo_host_error(e) from e
 
 
-@retry_on_exception(max_tries=3, initial_delay=3, backoff_factor=2)
+def _get_pages(
+    url: str,
+    token: str,
+    what: str,
+    *,
+    api_url: Optional[str] = None,
+) -> Optional[List[Dict[str, Any]]]:
+  base_url = _resolve_api_url_client(api_url, token)
+  with _open_github_session_client() as session:
+    try:
+      return _get_pages_with_retries(
+          url, token, api_url=base_url, what=what, session=session
+      )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logger.warning("Failed to get %s: %s", what, rest.scrub(str(e), (token,)))
+      return None
+
+
+@retry_on_exception(
+    max_tries=3,
+    initial_delay=3,
+    backoff_factor=2,
+    non_retryable=(GitHubClientError,),
+)
 def _post_or_update_sticky_comment_api(
-    token: str, repo: str, pr_number: int, body: str
+    token: str,
+    repo: str,
+    pr_number: int,
+    body: str,
+    *,
+    api_url: Optional[str] = None,
+    session: Optional[requests.Session] = None,
 ) -> Optional[str]:
+  base_url = _resolve_api_url_client(api_url, token)
   marked_body = f"{STICKY_SUMMARY_MARKER}\n" + truncate_comment_body(
       body, reserved=len(STICKY_SUMMARY_MARKER) + 1
   )
-  with requests.Session() as session:
-    existing_id = _find_sticky_comment_id(session, token, repo, pr_number)
+  with _open_github_session_client(session) as active:
+    try:
+      existing_id = _find_sticky_comment_id(
+          active, token, repo, pr_number, api_url=base_url
+      )
+    except RepoHostRateLimitError as e:
+      raise _RetryableHTTPError(429, str(e)[:300]) from e
+    except RepoHostError as e:
+      if isinstance(e.__cause__, requests.RequestException) or (
+          "GitHub API error 5" in str(e)
+      ):
+        raise
+      raise _map_repo_host_error(e) from e
+
     if existing_id is not None:
-      resp = session.patch(
-          f"{GITHUB_API_URL}/repos/{repo}/issues/comments/{existing_id}",
+      context = f"updating sticky comment {existing_id} on PR #{pr_number}"
+      resp = active.patch(
+          f"{base_url}/repos/{repo}/issues/comments/{existing_id}",
           headers=_headers(token),
           json={"body": marked_body},
           timeout=_REQUEST_TIMEOUT_SECONDS,
+          allow_redirects=False,
       )
     else:
-      resp = session.post(
-          f"{GITHUB_API_URL}/repos/{repo}/issues/{pr_number}/comments",
+      context = f"creating sticky comment on PR #{pr_number}"
+      resp = active.post(
+          f"{base_url}/repos/{repo}/issues/{pr_number}/comments",
           headers=_headers(token),
           json={"body": marked_body},
           timeout=_REQUEST_TIMEOUT_SECONDS,
+          allow_redirects=False,
       )
-    resp.raise_for_status()
-  return resp.json().get("html_url")
+  _raise_if_retryable(resp, (token,))
+  try:
+    rest.check_response(resp, context, (token,), host_name="GitHub")
+    data = rest.parse_json(resp, context, (token,))
+  except RepoHostError as e:
+    raise _map_repo_host_error(e) from e
+  return data.get("html_url") if isinstance(data, dict) else None
 
 
 def _find_sticky_comment_id(
-    session: requests.Session, token: str, repo: str, pr_number: int
+    session: requests.Session,
+    token: str,
+    repo: str,
+    pr_number: int,
+    *,
+    api_url: Optional[str] = None,
 ) -> Optional[int]:
-  url: Optional[str] = (
-      f"{GITHUB_API_URL}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
+  base_url = _resolve_api_url_client(api_url, token)
+  url = f"{base_url}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
+  comments = rest.get_pages(
+      session,
+      url,
+      f"the issue comments of PR #{pr_number}",
+      api_url=base_url,
+      headers=_headers(token),
+      tokens=(token,),
+      host_name="GitHub",
+      max_pages=_MAX_PAGES,
   )
-  while url:
-    resp = session.get(
-        url, headers=_headers(token), timeout=_REQUEST_TIMEOUT_SECONDS
-    )
-    resp.raise_for_status()
-    comments = resp.json()
-    if not isinstance(comments, list):
-      return None
-    for comment in comments:
-      if is_bot_comment(comment) and STICKY_SUMMARY_MARKER in (
-          comment.get("body") or ""
-      ):
-        return comment.get("id")
-    url = resp.links.get("next", {}).get("url")
+  for comment in comments:
+    if is_bot_comment(comment) and STICKY_SUMMARY_MARKER in (
+        comment.get("body") or ""
+    ):
+      return comment.get("id")
   return None
 
 
 def _first_review_comment_id(
-    repo: str, pr_number: int, token: str, review_id: int
+    repo: str,
+    pr_number: int,
+    token: str,
+    review_id: int,
+    *,
+    api_url: Optional[str] = None,
 ) -> int:
   if not review_id:
     return 0
+  base_url = _resolve_api_url_client(api_url, token)
   comments = _get_pages(
-      f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}/reviews/{review_id}/comments?per_page=100",
+      f"{base_url}/repos/{repo}/pulls/{pr_number}/reviews/{review_id}/comments?per_page=100",
       token,
       f"review {review_id} comments on PR #{pr_number}",
+      api_url=base_url,
   )
   if not comments:
     return 0
@@ -958,22 +1768,38 @@ def _with_comment_id(
   return dataclasses.replace(result, comment_id=_positive_id(response.get("id")))
 
 
-@retry_on_exception(max_tries=3, initial_delay=3, backoff_factor=2)
-def _delete_with_retries(url: str, token: str) -> Any:
-  with requests.Session() as session:
-    resp = session.delete(
-        url, headers=_headers(token), timeout=_POST_TIMEOUT_SECONDS
+@retry_on_exception(
+    max_tries=3,
+    initial_delay=3,
+    backoff_factor=2,
+    non_retryable=(GitHubClientError,),
+)
+def _delete_with_retries(
+    url: str,
+    token: str,
+    *,
+    session: Optional[requests.Session] = None,
+) -> Any:
+  with _open_github_session_client(session) as active:
+    resp = active.delete(
+        url,
+        headers=_headers(token),
+        timeout=_POST_TIMEOUT_SECONDS,
+        allow_redirects=False,
     )
-  _raise_if_retryable(resp)
+  _raise_if_retryable(resp, (token,))
   return resp
 
 
 def _delete(url: str, token: str, what: str) -> bool:
-  try:
-    resp = _delete_with_retries(url, token)
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Failed to delete %s: %s", what, e)
-    return False
+  with _open_github_session_client() as session:
+    try:
+      resp = _delete_with_retries(url, token, session=session)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logger.warning(
+          "Failed to delete %s: %s", what, rest.scrub(str(e), (token,))
+      )
+      return False
   status = resp.status_code
   if 200 <= status < 300 or status == 404:
     return True
