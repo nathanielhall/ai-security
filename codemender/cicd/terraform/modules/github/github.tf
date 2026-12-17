@@ -14,21 +14,58 @@
 
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 
 locals {
-  normalized_github_owner = trimsuffix(
-    replace(replace(trimspace(var.github_owner), "https://github.com/", ""), "http://github.com/", ""),
-    "/"
+  github_server_url_parts = try(
+    regex("^(?i:https)://([^/@:\\s?#]+(?::[1-9][0-9]{0,4})?)(.*)$", trimspace(var.github_server_url)),
+    null,
+  )
+
+  normalized_github_server_url = (
+    local.github_server_url_parts != null
+    ? trim("https://${lower(local.github_server_url_parts[0])}${local.github_server_url_parts[1]}", "/")
+    : "https://github.com"
+  )
+
+  is_ghes = local.normalized_github_server_url != "https://github.com"
+
+  # Strip optional :port so gh auth login --hostname / GH_HOST target the hostname.
+  github_server_host = (
+    local.github_server_url_parts != null
+    ? split(":", lower(local.github_server_url_parts[0]))[0]
+    : "github.com"
+  )
+
+  github_api_base_url_override_parts = (
+    trimspace(var.github_api_base_url) != ""
+    ? try(regex("^(?i:https)://([^/@:\\s?#]+(?::[1-9][0-9]{0,4})?)(.*)$", trimspace(var.github_api_base_url)), null)
+    : null
+  )
+
+  # Ensure a single trailing slash as required by integrations/github.
+  github_api_base_url = (
+    local.github_api_base_url_override_parts != null
+    ? "${trim("https://${lower(local.github_api_base_url_override_parts[0])}${local.github_api_base_url_override_parts[1]}", "/")}/"
+    : (local.is_ghes ? "${local.normalized_github_server_url}/api/v3/" : null)
+  )
+
+  oidc_issuer_uri_override_parts = (
+    trimspace(var.oidc_issuer_uri) != ""
+    ? try(regex("^(?i:https)://([^/@:\\s?#]+(?::[1-9][0-9]{0,4})?)(.*)$", trimspace(var.oidc_issuer_uri)), null)
+    : null
+  )
+
+  normalized_github_owner = trim(
+    replace(trimspace(var.github_owner), "/^(?i:https?)://[^/]+(?:/|$)/", ""),
+    "/",
   )
 
   normalized_repos = [
     for r in var.github_repositories :
     trimsuffix(
-      trimsuffix(
-        replace(replace(trimspace(r), "https://github.com/", ""), "http://github.com/", ""),
-        "/"
-      ),
-      ".git"
+      trim(replace(trimspace(r), "/^(?i:https?)://[^/]+(?:/|$)/", ""), "/"),
+      ".git",
     )
   ]
 
@@ -43,7 +80,11 @@ locals {
   ])
 
   # GitHub OIDC trust configuration exported for consumption by terraform/modules/wif
-  oidc_issuer_uri = "https://token.actions.githubusercontent.com"
+  oidc_issuer_uri = (
+    local.oidc_issuer_uri_override_parts != null
+    ? trim("https://${lower(local.oidc_issuer_uri_override_parts[0])}${local.oidc_issuer_uri_override_parts[1]}", "/")
+    : (local.is_ghes ? "${local.normalized_github_server_url}/_services/token" : "https://token.actions.githubusercontent.com")
+  )
 
   oidc_attribute_mapping = {
     "google.subject"             = "assertion.sub"

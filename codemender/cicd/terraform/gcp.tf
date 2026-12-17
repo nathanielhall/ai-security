@@ -16,6 +16,7 @@
 # Governing: docs/openspec/specs/tech/components/cloud-build/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 
 module "gcp" {
   source = "./modules/gcp"
@@ -37,7 +38,7 @@ module "gcp" {
   vpc_connector_machine_type      = var.vpc_connector_machine_type
   auto_build_image                = var.auto_build_image
   cloudbuild_connection           = var.cloudbuild_connection
-  cloudbuild_repo_uri             = trimspace(var.cloudbuild_repo_uri) != "" ? trimspace(var.cloudbuild_repo_uri) : (trimspace(var.github_owner) != "" ? "https://github.com/${trimspace(var.github_owner)}/ai-security.git" : "")
+  cloudbuild_repo_uri             = local.effective_cloudbuild_repo_uri
   cloudbuild_repository_name      = var.cloudbuild_repository_name
   cloudbuild_repository_id        = var.cloudbuild_repository_id
   cloudbuild_trigger_branch_regex = var.cloudbuild_trigger_branch_regex

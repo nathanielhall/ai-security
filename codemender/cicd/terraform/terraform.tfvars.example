@@ -13,6 +13,8 @@
 # limitations under the License.
 
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 
 # ==============================================================================
 # Instructions
@@ -118,12 +120,17 @@ execution_mode = "cloud_run" # or "local"
 #   2. Set cloudbuild_connection below to the connection name (e.g., "github-conn")
 #      or its full resource ID ("projects/.../locations/.../connections/...").
 # Terraform will link your ai-security repository and create a push trigger.
+# For private GitHub Enterprise Server (GHES) deployments, keep this disabled ("")
+# and deploy runner container updates outbound via `make deploy-cloudrun` or
+# `gcloud builds submit`.
 # Default: "" (disabled)
 # cloudbuild_connection = ""
 
 # Optional HTTPS Git clone URI for Cloud Build v2 repository linking. Defaults to
-# "https://github.com/<github_owner>/ai-security.git" when github_owner is set.
-# Required when cloudbuild_connection is set for GitLab or when github_owner is "".
+# "<normalized_github_server_url>/<normalized_github_owner>/ai-security.git"
+# (for example, "https://github.com/<github_owner>/ai-security.git") when
+# github_owner is set. Required when cloudbuild_connection is set for GitLab or
+# when github_owner is "".
 # cloudbuild_repo_uri = ""
 
 # Optional full resource ID of an already-linked 2nd-gen Cloud Build repository
@@ -195,6 +202,43 @@ github_repositories = [
   # "my-github-org/another-repo",
   "TODO"
 ]
+
+# Optional GitHub Enterprise Server (GHES) & OIDC Federation Settings:
+# Leave unset for github.com. Setting any of these activates GitHub in Terraform
+# (so github_owner must also be configured when required by github_scope_type).
+# For two-tier deployments separating shared Core GCP from per-host GHES state
+# (for example, github.com alongside private GHES), see terraform/examples/ghes/.
+
+# HTTPS base URL of the GitHub host. When set to a non-github.com URL, Terraform
+# derives "<github_server_url>/api/v3/" for the GitHub provider and
+# "<github_server_url>/_services/token" for the WIF OIDC issuer, and includes
+# `gh auth login --hostname <host>` / `GH_HOST=<host>` guidance in
+# next_step_private_key_injection.
+# Default: "https://github.com"
+# github_server_url = "https://ghes.example.com"
+
+# Optional HTTPS override for the GitHub REST API base URL (must be HTTPS;
+# trailing slash is normalized automatically).
+# Default: "" (null on github.com; "<normalized_github_server_url>/api/v3/" on GHES)
+# github_api_base_url = ""
+
+# Optional HTTPS override for the GitHub Actions OIDC issuer URI.
+# Default: "" ("https://token.actions.githubusercontent.com" on github.com;
+# "<normalized_github_server_url>/_services/token" on GHES)
+# github_oidc_issuer_uri = ""
+
+# Optional offline JWKS document containing public OIDC verification keys
+# (inline JSON text or readable file path; '~' is expanded). Useful for private
+# GHES instances unreachable from Google Cloud STS. Non-sensitive (public keys
+# only) so diffs remain visible during two-key rotation. Forwarded strictly to
+# module.wif["github"] (never to module.wif["gitlab"]).
+# Default: null (use live OIDC discovery)
+# github_oidc_jwks_json = null
+
+# Optional list of acceptable 'aud' claim values for GitHub/GHES OIDC tokens.
+# Forwarded strictly to module.wif["github"] (never to module.wif["gitlab"]).
+# Default: [] (retain Google Cloud's default STS audience)
+# github_oidc_allowed_audiences = []
 
 # Optional GitHub Repository Bootstrap & Provider Auth:
 # When github_repositories is non-empty, CodeMender bootstraps target repositories

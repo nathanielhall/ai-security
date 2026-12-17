@@ -1,0 +1,19 @@
+{
+  "keys": [
+    {
+      "use": "sig",
+      "kty": "RSA",
+      "kid": "synthetic-rsa-1",
+      "alg": "RS256",
+      "n": "synthetic-public-rsa-modulus-placeholder",
+      "e": "AQAB"
+    },
+    {
+      "y": "synthetic-public-ec-y-placeholder",
+      "x": "synthetic-public-ec-x-placeholder",
+      "kty": "EC",
+      "kid": "synthetic-ec-1",
+      "crv": "P-256"
+    }
+  ]
+}

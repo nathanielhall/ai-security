@@ -1,0 +1,66 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0010
+
+# Copy this file to terraform.tfvars and fill in all TODO values.
+
+# --- GCP Project & Dedicated GHES WIF Identifiers ---
+# Keep these IDs unique per federated host (do NOT reuse github.com's
+# codemender-wif-* pool). Google Cloud IAM evaluates principalSet:// bindings
+# at the pool level, not the provider level.
+gcp_project_id         = "TODO"
+gcp_wif_pool_id        = "codemender-ghes-wif-pool"
+gcp_wif_provider_id    = "codemender-ghes-wif-provider"
+gcp_service_account_id = "codemender-ghes-wif-sa"
+
+# --- Outputs from ../core-gcp ---
+# Run `terraform -chdir=../core-gcp output` and paste each value below.
+execution_mode          = "cloud_run"
+gcp_region              = "us-central1" # core-gcp output: region (string)
+gcs_transit_bucket_name = "TODO"        # core-gcp output: reports_bucket_name (string)
+cloud_run_job_name      = "TODO"        # core-gcp output: runner_job_name (string)
+
+# IMPORTANT: core-gcp exports `runner_service_account_email` as a single string,
+# while `cloud_run_runtime_sa_emails` expects a list(string). Wrap the single
+# email in a one-element list as shown below:
+cloud_run_runtime_sa_emails = [
+  "TODO", # [core-gcp output: runner_service_account_email]
+]
+
+# --- GHES Host & Repository Scoping ---
+github_server_url   = "https://ghes.example.com"
+github_scope_type   = "org" # "org", "user", or "repositories"
+github_owner        = "TODO"
+github_repositories = [
+  # "my-repo",
+  # "my-org/another-repo",
+]
+
+# Optional endpoint overrides (leave empty to derive /api/v3/ and /_services/token):
+# github_api_base_url = ""
+# oidc_issuer_uri     = ""
+
+# --- Offline JWKS & Allowed Audiences (for private GHES) ---
+# Provide inline JSON or a readable file path ('~' is expanded) containing public
+# RSA/EC keys only (strip x5c, x5t, x5t#S256 fields first; see ../README.md).
+# oidc_jwks_json         = "./ghes-jwks.json"
+# oidc_allowed_audiences = []
+
+# --- Optional GHES Provider Auth (for repository bootstrap) ---
+# Defaults to `gh auth login --hostname <host>` or GITHUB_TOKEN if omitted.
+# github_mgmt_token          = null
+# github_app_id              = ""
+# github_app_installation_id = ""
+# github_app_pem_file        = ""

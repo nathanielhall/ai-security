@@ -14,6 +14,7 @@
 
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 
 terraform {
   required_version = ">= 1.9.0"
@@ -44,9 +45,9 @@ locals {
     var.github_app_installation_id != "" &&
     var.github_app_pem_file != ""
   )
-  normalized_github_owner = trimsuffix(
-    replace(replace(trimspace(var.github_owner), "https://github.com/", ""), "http://github.com/", ""),
-    "/"
+  normalized_github_owner = trim(
+    replace(trimspace(var.github_owner), "/^(?i:https?)://[^/]+(?:/|$)/", ""),
+    "/",
   )
 }
 
@@ -66,7 +67,8 @@ provider "google-beta" {
 # reads GITHUB_TOKEN or a saved login) and checks ambient GITHUB_OWNER/GITHUB_APP_* env
 # vars during provider startup; revisit once `auth_mode = "none"` ships.
 provider "github" {
-  owner = local.github_enabled && local.normalized_github_owner != "" ? local.normalized_github_owner : null
+  base_url = local.github_enabled ? local.effective_github_api_base_url : null
+  owner    = local.github_enabled && local.normalized_github_owner != "" ? local.normalized_github_owner : null
   token = (
     !local.github_enabled
     ? ""

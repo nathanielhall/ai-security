@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Governing: docs/openspec/specs/tech/components/cloud-build/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0002
 
@@ -90,6 +93,18 @@ run "local_mode" {
   assert {
     condition     = output.gitlab_ci_variables == null && output.next_step_gitlab_manual_setup == null
     error_message = "Expected GitLab outputs to be null when GitLab is inactive."
+  }
+
+  assert {
+    condition = (
+      local.effective_github_api_base_url == null &&
+      module.github[0].oidc_issuer_uri == "https://token.actions.githubusercontent.com" &&
+      local.host_oidc["github"].oidc_issuer_uri == "https://token.actions.githubusercontent.com" &&
+      local.host_oidc["github"].oidc_jwks_json == null &&
+      length(local.host_oidc["github"].oidc_allowed_audiences) == 0 &&
+      local.effective_cloudbuild_repo_uri == "https://github.com/test-org/ai-security.git"
+    )
+    error_message = "Expected github.com defaults to preserve null base_url, default issuer, omitted JWKS/audiences, and github.com cloudbuild_repo_uri."
   }
 }
 
@@ -435,4 +450,178 @@ run "multi_host_github_and_gitlab_cloud_run_mode" {
     )
     error_message = "Expected both GitHub and GitLab outputs to be populated in multi-host mode."
   }
+}
+
+run "ghes_derivation_owner_stripping_and_cloudbuild_repo_uri" {
+  command = plan
+
+  variables {
+    github_server_url   = "  https://GHES.example.com/  "
+    github_owner        = "https://ghes.example.com:8443/acme-org/"
+    github_repositories = ["repo-a", "https://ghes.example.com/acme-org/repo-b.git"]
+  }
+
+  assert {
+    condition = (
+      local.github_enabled == true &&
+      local.normalized_github_server_url == "https://ghes.example.com" &&
+      local.effective_github_api_base_url == "https://ghes.example.com/api/v3/" &&
+      local.normalized_github_owner == "acme-org" &&
+      local.effective_cloudbuild_repo_uri == "https://ghes.example.com/acme-org/ai-security.git"
+    )
+    error_message = "Expected GHES server URL, provider base_url, owner stripping, and cloudbuild_repo_uri fallback to derive properly."
+  }
+
+  assert {
+    condition = (
+      module.github[0].github_api_base_url == "https://ghes.example.com/api/v3/" &&
+      module.github[0].oidc_issuer_uri == "https://ghes.example.com/_services/token" &&
+      local.host_oidc["github"].oidc_issuer_uri == "https://ghes.example.com/_services/token" &&
+      strcontains(output.next_step_private_key_injection, "--hostname ghes.example.com") &&
+      strcontains(output.next_step_private_key_injection, "GH_HOST=ghes.example.com")
+    )
+    error_message = "Expected GHES OIDC issuer and gh CLI host guidance to wire through module.github[0] and module.wif[\"github\"]."
+  }
+}
+
+run "ghes_explicit_overrides_and_cloudbuild_repo_uri_override" {
+  command = plan
+
+  variables {
+    github_server_url      = "https://ghes.example.com"
+    github_api_base_url    = "HTTPS://PROXY.example.com/CustomApi/v3"
+    github_oidc_issuer_uri = "HTTPS://IDP.example.com/CustomToken/"
+    cloudbuild_repo_uri    = "  https://mirror.example.com/custom/ai-security.git  "
+  }
+
+  assert {
+    condition = (
+      local.effective_github_api_base_url == "https://proxy.example.com/CustomApi/v3/" &&
+      module.github[0].github_api_base_url == "https://proxy.example.com/CustomApi/v3/" &&
+      module.github[0].oidc_issuer_uri == "https://idp.example.com/CustomToken" &&
+      local.host_oidc["github"].oidc_issuer_uri == "https://idp.example.com/CustomToken" &&
+      local.effective_cloudbuild_repo_uri == "https://mirror.example.com/custom/ai-security.git"
+    )
+    error_message = "Expected explicit GHES API base URL, OIDC issuer URI, and cloudbuild_repo_uri overrides to take precedence."
+  }
+}
+
+run "ghes_server_url_without_owner_activates_and_fails_fast" {
+  command = plan
+
+  variables {
+    github_owner        = ""
+    github_repositories = []
+    github_server_url   = "https://ghes.example.com"
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
+}
+
+run "github_oidc_jwks_without_owner_activates_and_fails_fast" {
+  command = plan
+
+  variables {
+    github_owner          = ""
+    github_repositories   = []
+    github_oidc_jwks_json = "modules/wif/tests/fixtures/valid_jwks.json"
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
+}
+
+run "github_oidc_allowed_audiences_without_owner_activates_and_fails_fast" {
+  command = plan
+
+  variables {
+    github_owner                  = ""
+    github_repositories           = []
+    github_oidc_allowed_audiences = ["https://iam.googleapis.com/custom"]
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
+}
+
+run "ghes_jwks_and_audiences_isolated_to_github_wif_in_multi_host" {
+  command = plan
+
+  variables {
+    github_server_url             = "https://ghes.example.com"
+    github_owner                  = "test-org"
+    github_repositories           = ["repo-a"]
+    github_oidc_jwks_json         = "modules/wif/tests/fixtures/valid_jwks.json"
+    github_oidc_allowed_audiences = ["https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/codemender-wif-pool/providers/codemender-wif-provider"]
+    execution_mode                = "cloud_run"
+    gcs_transit_bucket_name       = "cm-transit-bucket"
+    cloud_run_job_name            = "codemender-runner"
+    cloud_run_runtime_sa_emails   = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
+    gitlab = {
+      allowed_group_ids = ["42"]
+    }
+  }
+
+  override_resource {
+    target          = module.wif["github"].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.wif["gitlab"].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-gitlab-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-gitlab-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  assert {
+    condition = (
+      local.host_oidc["github"].oidc_jwks_json == "modules/wif/tests/fixtures/valid_jwks.json" &&
+      local.host_oidc["github"].oidc_allowed_audiences == tolist(["https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/codemender-wif-pool/providers/codemender-wif-provider"])
+    )
+    error_message = "Expected module.wif[\"github\"] to receive github_oidc_jwks_json and github_oidc_allowed_audiences."
+  }
+
+  assert {
+    condition = (
+      local.host_oidc["gitlab"].oidc_jwks_json == null &&
+      length(local.host_oidc["gitlab"].oidc_allowed_audiences) == 0
+    )
+    error_message = "Expected module.wif[\"gitlab\"] to receive null oidc_jwks_json and empty oidc_allowed_audiences (never GitHub JWKS/audiences)."
+  }
+}
+
+run "root_rejects_non_https_github_server_url" {
+  command = plan
+
+  variables {
+    github_server_url = "http://ghes.example.com"
+  }
+
+  expect_failures = [
+    var.github_server_url,
+  ]
+}
+
+run "root_rejects_bare_github_owner_url_without_trailing_slash" {
+  command = plan
+
+  variables {
+    github_owner        = "https://ghes.example.com"
+    github_repositories = []
+  }
+
+  expect_failures = [
+    var.github_owner,
+  ]
 }

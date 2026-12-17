@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0008
 
 # --- GCP Infrastructure Variables ---
 
@@ -111,6 +112,25 @@ variable "oidc_attribute_condition" {
   validation {
     condition     = length(trimspace(var.oidc_attribute_condition)) > 0
     error_message = "oidc_attribute_condition must be a non-empty CEL expression."
+  }
+}
+
+variable "oidc_jwks_json" {
+  type        = string
+  default     = null
+  sensitive   = false
+  description = "Optional JWKS document containing public OIDC verification keys (inline JSON text or a readable file path; '~' is expanded). When null or empty/whitespace-only, omitted so Google Cloud uses live OIDC discovery."
+}
+
+variable "oidc_allowed_audiences" {
+  type        = list(string)
+  default     = []
+  nullable    = false
+  description = "Optional list of acceptable 'aud' claim values for OIDC tokens. When empty, omitted (null) to retain Google Cloud's default STS audience."
+
+  validation {
+    condition     = alltrue([for a in var.oidc_allowed_audiences : a != null && length(trimspace(a)) > 0])
+    error_message = "Each entry in oidc_allowed_audiences must be a non-empty, non-whitespace string."
   }
 }
 
