@@ -35,11 +35,11 @@ design establishes `terraform/` as the single multi-host root Terraform
 entrypoint composing focused child modules:
 
 1. `terraform/modules/wif/`: Repo-host-agnostic Google Cloud Workload Identity
-   Federation and mode-aware Caller Service Account IAM (`hashicorp/google`
-   only).
-1. `terraform/modules/github/`: GitHub OIDC trust scoping and optional GitHub
-   repository secret, variable, and label bootstrap (`integrations/github`
-   only).
+   Federation (including optional offline JWKS and allowed audiences) and
+   mode-aware Caller Service Account IAM (`hashicorp/google` only).
+1. `terraform/modules/github/`: GitHub (`github.com` and GHES) OIDC trust
+   scoping and optional GitHub repository secret, variable, and label bootstrap
+   (`integrations/github` only; no duplicate `terraform/modules/ghes/` module).
 1. `terraform/modules/gitlab/`: GitLab OIDC trust scoping and GitLab group and
    project CI/CD variable setup (`gitlabhq/gitlab` only; see
    [Terraform (GitLab) Component Design](../terraform-gitlab/design.md)).
@@ -349,6 +349,40 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
     variable, and one entry in `local.enabled_hosts`.
   - **Safe upgrades:** `moved` blocks preserve live GitHub state in-place.
 
+### Decision 7: Repo-Host-Agnostic Offline JWKS & Allowed Audiences in `terraform/modules/wif` {#decision-7}
+
+**Implements:** [REQ-0008](spec.md#req-0008)
+
+- **Choice:** Add optional `var.oidc_jwks_json` (non-sensitive, `default = null`, accepting inline JSON or a `pathexpand`-resolved file path and normalizing to compact canonical JSON via `jsonencode(jsondecode(...))`) and `var.oidc_allowed_audiences` (`list(string)`, `default = []`) to `terraform/modules/wif/`. Validate decoded JWKS documents in `lifecycle` `precondition` blocks on `google_iam_workload_identity_pool_provider.wif_provider`, rejecting empty or `> 8` `keys`, non-`RSA`/`EC` `kty`, duplicate `kid`, private/symmetric fields (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`), and X.509 fields (`x5c`, `x5t`, `x5t#S256`) with a `jq` stripping hint. In root `terraform/`, forward prefixed `var.github_oidc_jwks_json` and `var.github_oidc_allowed_audiences` strictly to `module.wif["github"]`.
+- **Rationale:**
+  - Private VCS hosts behind corporate firewalls cannot be queried by Google Cloud STS for live `/.well-known/openid-configuration` discovery. Placing `oidc_jwks_json` in `terraform/modules/wif/` keeps it reusable across GHES, self-hosted GitLab, and any future private OIDC issuer.
+  - Keeping `oidc_jwks_json` non-sensitive lets operators audit public key diffs in `terraform plan` output (for example during two-key rotation), while preconditions guard against accidentally committing private or symmetric key material into Terraform state.
+  - Prefixing the root forwarding variables with `github_` avoids silently applying a GHES JWKS to `module.wif["gitlab"]` when both hosts are enabled in root `terraform/`.
+- **Alternatives Considered:**
+  - *Marking `oidc_jwks_json` `sensitive = true`:* Rejected because JWKS files hold only public verification keys; hiding diffs makes key-rotation verification harder while offering no protection against a mis-pasted private key (which preconditions block outright).
+  - *Requiring a public DMZ reverse proxy exposing `/.well-known/*`:* Rejected as a mandatory dependency because regulated networks often prohibit inbound exposure; operators who prefer a DMZ proxy can still leave `oidc_jwks_json` unset.
+
+### Decision 8: Parameterizing `terraform/modules/github` for GHES Instead of Adding `modules/ghes` {#decision-8}
+
+**Implements:** [REQ-0001](spec.md#req-0001), [REQ-0009](spec.md#req-0009)
+
+- **Choice:** Keep `terraform/modules/` organized strictly by provider (`gcp`, `wif`, `github`, `gitlab`) with no `terraform/modules/ghes/` duplicate. Add optional `var.github_server_url` (default `"https://github.com"`, strict `https://` validation), `var.github_api_base_url`, and `var.oidc_issuer_uri` (`var.github_oidc_issuer_uri` in root `terraform/`) to parameterize `terraform/modules/github/` and root `terraform/provider.tf`. Derive `base_url = "<normalized_server_url>/api/v3/"` (trailing slash for `integrations/github`) and `oidc_issuer_uri = "<normalized_server_url>/_services/token"` when targeting a non-`github.com` host, generalize owner/repository URL stripping to arbitrary `http(s)://<host>/` prefixes, treat non-default GitHub host inputs as non-sensitive activation signals in root `local.github_enabled`, and include `gh --hostname <host>` guidance in `next_step_private_key_injection`.
+- **Rationale:** GHES and `github.com` share the same `integrations/github` provider, OIDC claim schema, and repository bootstrap resources in `terraform/modules/github/github.tf`; only the API base URL, OIDC issuer URI, URL prefix stripping, and `gh` CLI host guidance differ.
+- **Alternatives Considered:**
+  - *Duplicating `terraform/modules/github/` into `terraform/modules/ghes/`:* Rejected because it duplicates nearly all of `github.tf` and forces every repository secret/variable change to be maintained twice.
+
+### Decision 9: Two-Tier Split Example (`terraform/examples/ghes/`) & Dedicated WIF Pool Isolation {#decision-9}
+
+**Implements:** [REQ-0010](spec.md#req-0010)
+
+- **Choice:** Preserve root `terraform/` as the backward-compatible single-host quickstart, and provide a two-tier split example blueprint under `terraform/examples/ghes/`:
+  1. `core-gcp/`: Deploys `terraform/modules/gcp` once in its own state with zero VCS provider dependencies and exports transit bucket, Cloud Run job, region, and `WorkerSa` email.
+  2. `vcs-ghes/`: Deploys `terraform/modules/wif` + `terraform/modules/github` in a separate state consuming Core GCP outputs, using GHES-distinct default WIF IDs (`gcp_wif_pool_id`, `gcp_wif_provider_id`, `gcp_service_account_id`).
+- **Rationale:** Enterprise and hybrid operators (for example, running `github.com` and private GHES concurrently, or managing Core GCP and VCS credentials under separate teams) can separate Core GCP lifecycle and state from private VCS federation without duplicating `terraform/modules/gcp` or breaking existing root `terraform/` users. Dedicated WIF pools per host prevent IAM `principalSet://` collisions when two hosts share an organization name.
+- **Alternatives Considered:**
+  - *Replacing root `terraform/` with split roots:* Rejected because it would force existing single-host `cloud_run` operators through a breaking state migration and double-apply workflow.
+  - *Sharing one WIF pool across multiple OIDC providers (e.g., `github.com` and GHES):* Rejected because Google Cloud IAM evaluates `principalSet://` bindings at the pool level, allowing a matching org or repo claim from one host to impersonate the coordinator identity intended for another.
+
 ## Architecture
 
 ### Unified Root & Child Module Composition (`local` vs. `cloud_run`)
@@ -465,6 +499,25 @@ flowchart TD
 - **Multi-Host Apply Coupling** -> Configuring multiple platforms in one state
   enables a single `terraform apply` over shared Cloud Run resources, but
   couples refreshes and provider auth across those hosts.
+- **Offline JWKS Key-Rotation Operations** -> When `oidc_jwks_json` is set,
+  GHES upgrades or signing-key rotations are not picked up automatically by
+  Google Cloud STS.
+  - *Mitigation:* Follow a two-key overlap window when updating
+    `oidc_jwks_json` and re-applying Terraform (within the `8`-key cap). For an
+    emergency rotation, update the provider immediately via
+    `gcloud iam workload-identity-pools providers update-oidc --jwk-json-path=...`
+    and sync the updated file back into Terraform variables before the next
+    apply.
+- **Multi-Host WIF Pool & Transit Bucket Isolation** -> Sharing a WIF pool
+  across two OIDC providers allows matching organization names on different
+  hosts to satisfy the same `principalSet://` binding, and sharing a single GCS
+  transit bucket across hosts co-locates short-lived artifacts under
+  `<owner>/<repo>/<pr>/<head_sha>`.
+  - *Mitigation:* Always provision a dedicated WIF pool, provider, and
+    coordinator service account per host (as in
+    `terraform/examples/ghes/vcs-ghes/`). Customers wanting strict
+    storage-level tenant isolation per VCS can also instantiate separate
+    `core-gcp` (`module.gcp`) stacks with distinct `resource_prefix` values.
 
 ## Deployment & Rollback
 
@@ -482,6 +535,8 @@ flowchart TD
   - `terraform -chdir=terraform/modules/github init -backend=false && terraform -chdir=terraform/modules/github test`
   - `terraform -chdir=terraform/modules/gitlab init -backend=false && terraform -chdir=terraform/modules/gitlab test`
   - `terraform -chdir=terraform/modules/gcp init -backend=false && terraform -chdir=terraform/modules/gcp test`
+  - `terraform -chdir=terraform/examples/ghes/core-gcp init -backend=false && terraform -chdir=terraform/examples/ghes/core-gcp validate`
+  - `terraform -chdir=terraform/examples/ghes/vcs-ghes init -backend=false && terraform -chdir=terraform/examples/ghes/vcs-ghes validate`
 - **Rollback:** Revert the commit.
 
 ## Open Questions

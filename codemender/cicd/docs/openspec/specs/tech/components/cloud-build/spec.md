@@ -101,10 +101,11 @@ When `execution_mode = "cloud_run"`, `terraform/modules/gcp` and root `terraform
      - `cloudbuild_repository_id` (`string`, `default = ""`, validated when non-empty to match `projects/<project>/locations/<region>/connections/<conn>/repositories/<repo>`)
      - `cloudbuild_trigger_branch_regex` (`string`, `default = "^main$"`, validated to be non-empty)
    - Setting both `cloudbuild_connection` and `cloudbuild_repository_id` simultaneously MUST fail plan precondition validation.
-2. **Disabled-by-Default Behavior:**
+2. **Disabled-by-Default Behavior (Including Private GHES):**
    - When both `cloudbuild_connection` and `cloudbuild_repository_id` are empty (`""`), zero Cloud Build 2nd-generation repository or trigger resources MUST be planned, and `cloudbuild_trigger_id` (and root `cloud_run_cloudbuild_trigger_id`) MUST be `null`.
+   - For private GitHub Enterprise Server (GHES) deployments, `cloudbuild_connection` and `cloudbuild_repository_id` MUST remain disabled (`""`) by default: no inbound 2nd-generation GHES host connection or push trigger is required, and operators deploy worker image updates outbound via `make deploy-cloudrun` or `gcloud builds submit`.
 3. **2nd-Gen Repository & Trigger Provisioning:**
-   - When `cloudbuild_connection` is set (accepting either a short connection name or a full `projects/.../locations/.../connections/...` resource ID), `terraform/modules/gcp` MUST provision a regional 2nd-generation Cloud Build repository targeting the HTTPS Git clone URI (defaulting in root `terraform/` to `https://github.com/<github_owner>/ai-security.git` when `cloudbuild_repo_uri` is empty and `github_owner` is non-empty, and failing plan precondition validation when both are empty) and a regional Cloud Build push trigger bound to `<resource_prefix>-cloudbuild-sa`.
+   - When `cloudbuild_connection` is set (accepting either a short connection name or a full `projects/.../locations/.../connections/...` resource ID), `terraform/modules/gcp` MUST provision a regional 2nd-generation Cloud Build repository targeting the HTTPS Git clone URI (defaulting in root `terraform/` to `<normalized_github_server_url>/<normalized_github_owner>/ai-security.git`—resolving to `https://github.com/<normalized_github_owner>/ai-security.git` when targeting `github.com`, per [Terraform REQ-0009](../terraform/spec.md#req-0009)—when `cloudbuild_repo_uri` is empty and `github_owner` is non-empty, and failing plan precondition validation when both are empty) and a regional Cloud Build push trigger bound to `<resource_prefix>-cloudbuild-sa`.
    - When `cloudbuild_repository_id` is set instead, `terraform/modules/gcp` MUST attach the regional push trigger directly to that pre-linked repository without creating a duplicate `google_cloudbuildv2_repository` resource.
    - The push trigger MUST execute `codemender/cicd/cloudbuild.yaml` on branch pushes matching `cloudbuild_trigger_branch_regex`, filter `included_files` to container build inputs (`codemender/cicd/docker/runner.Dockerfile`, `codemender/cicd/.dockerignore`, `codemender/cicd/cloudbuild.yaml`, `codemender/cicd/packages/codemender/**`, `codemender/cicd/packages/launcher/**`) while excluding test files via `ignored_files` (`codemender/cicd/packages/codemender/**/*_test.py`, `codemender/cicd/packages/codemender/**/test_*.py`, `codemender/cicd/packages/codemender/**/testdata/**`, `codemender/cicd/packages/launcher/**/*_test.py`, `codemender/cicd/packages/launcher/**/test_*.py`, `codemender/cicd/packages/launcher/**/testdata/**`), and pass `_REGION`, `_REPO_NAME`, and `_JOB_NAME` substitutions.
 
@@ -126,6 +127,13 @@ When `execution_mode = "cloud_run"`, `terraform/modules/gcp` and root `terraform
 - **GIVEN** `cloudbuild_connection = "gitlab-conn"` and `cloudbuild_repo_uri = ""` in `terraform/modules/gcp` (or in root `terraform/` with `github_owner = ""`)
 - **WHEN** `terraform plan` is executed
 - **THEN** Terraform fails precondition validation requiring `cloudbuild_repo_uri` to be specified.
+
+#### Scenario: Private GHES Remains Outbound-Only by Default and Derives Custom-Host URI When Opted In
+
+- **GIVEN** `execution_mode = "cloud_run"`, `github_server_url = "https://ghes.example.com"`, `github_owner = "acme-org"`, `cloudbuild_connection = ""`, and `cloudbuild_repository_id = ""` in root `terraform/`
+- **WHEN** `terraform plan` is executed
+- **THEN** zero Cloud Build 2nd-generation repository or push trigger resources are planned and `cloud_run_cloudbuild_trigger_id` is `null` (so operators deploy worker images outbound via `make deploy-cloudrun` or `gcloud builds submit`)
+- **AND** when an operator explicitly sets `cloudbuild_connection = "ghes-conn"` with `cloudbuild_repo_uri = ""`, the planned repository remote URI defaults to `"https://ghes.example.com/acme-org/ai-security.git"` rather than `"https://github.com/acme-org/ai-security.git"`.
 
 ______________________________________________________________________
 

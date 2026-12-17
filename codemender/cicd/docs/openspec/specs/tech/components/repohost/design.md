@@ -41,6 +41,7 @@ This design extracts that coordination state machine out of `gha_runner.py` and 
 - **Verify Semantic Alignment:** Align verification outcomes with [Verify](../verify/spec.md) and [Launcher REQ-0005](../launcher/spec.md#req-0005) (`DISMISSED` = remediated, `VERIFIED` = exploitable).
 - **Fail-Closed Security Gate Semantics:** Enforce deterministic post-publication merge gating (`SecurityGateState` with `exit 0`, or exit-code gating on hosts without commit-status writes) per [ADR-0004](../../../../../adr/ADR-0004.md) and [Security and Trust Zones](../../systems/security-and-trust-zones/design.md).
 - **Process-Level Signal Safety:** Trap signals at the CLI process boundary (`main()`) and provide safe cancellation in `Workflow.cancel()`.
+- **Shared Private VCS Transport & CA Hardening:** Centralize strict HTTPS URL normalization, redirect blocking, API path-prefix pagination guards, and fail-closed custom CA session construction in `repohost.rest` so all REST-based `RepoHost` adapters share one verified transport boundary.
 
 ### Non-Goals
 - **In-Memory DAG / Workgraph Engine:** Explicitly rejected in [CodeMender Runner System Design](../../systems/codemender-runner/design.md) Decision 3; CI workflows execute in separate OS processes and CI stages rather than complex in-memory DAGs.
@@ -135,6 +136,23 @@ This design extracts that coordination state machine out of `gha_runner.py` and 
   - *Displaying the SARIF `level`:* Rejected because `error` reads as a scan failure and cannot distinguish Critical from High.
   - *Falling back to the rule-level score or to `level`:* Rejected because both can misstate a finding's severity; `Not reported` is explicit.
   - *Joining `cm report --format json` by finding ID:* Rejected because it needs a second report artifact on every find path for information the SARIF already carries.
+
+### Decision 7: Shared Private VCS HTTP Transport & Custom CA Layer (`repohost.rest`) {#decision-7}
+
+**Implements:** [REQ-0012](spec.md#req-0012), [REQ-0013](spec.md#req-0013)
+
+- **Choice:** Extend [`packages/repohost/src/repohost/rest.py`](../../../../../../packages/repohost/src/repohost/rest.py) with three reusable primitives shared across REST-based `RepoHost` adapters:
+  1. Strict `https://` URL validation and normalization (rejecting non-HTTPS schemes, embedded userinfo, query strings, fragments, whitespace, control characters, and missing hosts or invalid ports; lowercasing scheme/host and stripping trailing slashes).
+  2. Redirect blocking (`allow_redirects=False` paired with `check_response()` rejecting `3xx` responses) and API path-prefix enforcement inside `get_pages()` alongside its existing normalized origin check and `MAX_PAGINATION_PAGES` ceiling.
+  3. A fail-closed custom CA `requests.Session` factory that rejects booleans/boolean strings, empty strings, missing or unreadable files, invalid PEM files, and paths whose `os.path.realpath()` resolves to or inside `$GITHUB_WORKSPACE` or `$CI_PROJECT_DIR`. When a valid CA file is provided, the factory mounts an `HTTPAdapter` configured with an `ssl.SSLContext` initialized from `certifi.where()` plus the custom PEM (`load_verify_locations(cafile=certifi.where())` and `load_verify_locations(cafile=custom_ca)`).
+- **Rationale:**
+  1. Placing transport and TLS checks in `repohost.rest` prevents duplicating subtle URL-parsing, pagination, and symlink-boundary checks across `GitHubRepoHost`, `GitLabRepoHost`, and future private VCS adapters (retrofitting `GitLabRepoHost` onto these helpers is a separate follow-up).
+  2. Canonicalizing with `os.path.realpath()` blocks an untrusted pull request from placing a rogue CA certificate inside the repository checkout (or hiding it behind a symlink) and redirecting TLS traffic.
+  3. Appending the custom PEM to `certifi` via `ssl.SSLContext` preserves trust for public CAs without writing merged temporary PEM files to disk.
+- **Alternatives Considered:**
+  - *Passing the custom CA path directly to `requests.Session.verify`:* Rejected because `requests` replaces `certifi` roots instead of appending to them; a single-CA internal PEM would break subsequent HTTPS hops to publicly trusted endpoints (such as cloud-hosted artifact blob redirects or GCP APIs).
+  - *Allowing `verify=False` or a boolean string to opt out of TLS verification:* Rejected because it opens bearer tokens (`GITHUB_TOKEN`, GitLab tokens) and PR comments to man-in-the-middle interception.
+  - *Duplicating URL and CA validation inside `repohost.github`:* Rejected because self-hosted GitLab and future private VCS adapters face the same internal-PKI and path-prefixed API constraints.
 
 ---
 
@@ -266,3 +284,4 @@ sequenceDiagram
 3. **Protected CI & CodeMender Config Downgrade:** Remediation patches affecting `.github/`, `.gitlab/`, `.gitlab-ci.y(a)ml`, `.codemender/`, `.codemender.y(a)ml`, `codemender.y(a)ml`, or containing Markdown code fences are downgraded to non-committable plain patch comments, while host adapters enforce inline diff-hunk placement via try-inline-then-fallback.
 4. **Content Sanitization:** Markdown output escapes unescaped table delimiter pipes (`\|`) without breaking existing `\|` escapes, idempotently neutralizes leading `/` quick actions and `@` mentions (`&#47;`, `&#64;`), escapes raw HTML angle brackets (`&lt;`, `&gt;`), strips/neutralizes inline, reference, shortcut, and consecutive-`!` Markdown image syntax (`![`, `!![`) in linear time against 0-click image proxy exfiltration, uses dynamic backtick fences longer than embedded diff backtick runs, and validates `^[a-zA-Z0-9_.-]+$` output keys.
 5. **Three-Zone Credential Isolation ([Security and Trust Zones](../../systems/security-and-trust-zones/design.md)):** Zone 1 host tokens (`$GITHUB_TOKEN`, `$CI_JOB_TOKEN`, GitLab API tokens) remain in Zone 1 (host runner process) and are never passed into `Launcher` methods or placed inside the staged repository workspace. Archive sanitization and Zone 2 WIF credentials are governed exclusively by [Launcher REQ-0002](../launcher/spec.md#req-0002) and [REQ-0008](../launcher/spec.md#req-0008).
+6. **Private VCS Transport & Internal-PKI Isolation:** `repohost.rest` restricts host and API base URLs to `https://` without userinfo, queries, or fragments, disables automatic redirects on standard REST calls, confines `Link` pagination to the normalized origin and API path prefix, and loads custom CA bundles strictly via `ssl.SSLContext` appended onto `certifi` roots after rejecting boolean values, unreadable files, and `realpath` targets inside `$GITHUB_WORKSPACE` or `$CI_PROJECT_DIR`.

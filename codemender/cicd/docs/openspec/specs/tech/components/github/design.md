@@ -36,6 +36,9 @@ Governed by the [GitHub Component Specification](spec.md), [RepoHost Component S
 
 ### Non-Goals
 - Mutating tracked `.github/workflows/*` files via Terraform `github_repository_file` resources.
+- Adding `runs-on` parameterization to `codemender-cicd-scan.yml` or a `--runs-on` flag to `scripts/set-fork-owner.sh` (self-hosted and GHES customers own thin wrapper workflows invoking `codemender/cicd/.github/actions/codemender` directly).
+- Exposing a `ca_bundle_path` input on `codemender/cicd/.github/actions/codemender/action.yml` or mutating `NODE_EXTRA_CA_CERTS` inside the action.
+- Supporting GHEC Data Residency (`*.ghe.com` / `api.<tenant>.ghe.com`), `codemender-local` on GHES (`containers.<host>`, local Docker CA bind mounts), or the deprecated `branches.py` module.
 
 ---
 
@@ -188,6 +191,39 @@ flowchart TD
   - Post single-file, single-hunk, fence-safe candidate-diff suggestions outside `.github/` via `POST /repos/{repo}/pulls/{pr}/comments` (` ```suggestion `), downgrading non-committable patches to a line-anchored collapsible `<details>` patch comment when an in-diff target line exists, falling back on HTTP `422` (or omitted line) to `subject_type: "file"` (`65,536`-char line-boundary fence-safe cap) and on a further HTTP `422` to `{server_url}/{repo}/actions/runs/{run_id}#artifacts`.
   - Gate verify on non-fork `OWNER`/`MEMBER`/`COLLABORATOR` comments matching `@codemender[ \t]+verify` outside code fences/spans via `Workflow.run_preflight()`, enforce `MAX_CONCURRENT_VERIFIES = 4` and `VERIFY_LOCK_TTL_SECONDS = 2700` (`45m`), react `eyes`, pass `verify_reply_id` into `Workflow.run_verify()` so execution skips duplicate in-progress acknowledgments and posts the verdict reply to the thread, cap `CodeMender / Security Gate` status descriptions at `140` chars, delimit multiline `$GITHUB_OUTPUT` values with `_EOF_<8-byte-hex>_`, and inspect `codemender-report-pr-<N>` zip artifacts strictly in memory (`findings/*.sarif` first, skipping entries `> 20 MiB` uncompressed, default `3`-day retention).
 
+### Decision 8: GHES 3.14+ Call-Time Routing, Single-Hop Artifact Fetch & Host-Env Custom CA {#decision-8}
+
+**Implements:** [REQ-0008](spec.md#req-0008), [REQ-0009](spec.md#req-0009), [REQ-0010](spec.md#req-0010)
+
+- **Choice:**
+  1. Resolve the GitHub REST API base URL at call time across `repohost/github/{client,repo_host,store,gha_runner}.py` (`GITHUB_API_URL` -> derived `<GITHUB_SERVER_URL>/api/v3` on GHES -> `https://api.github.com` on `github.com`), passing all explicit and resolved URLs through the shared strict HTTPS validator in `repohost.rest` ([RepoHost Decision 7](../repohost/design.md#decision-7)). Leave deprecated `branches.py` unchanged and out of scope.
+  2. Set `allow_redirects=False` on all standard GitHub REST calls. For `/actions/artifacts/{id}/zip`, handle at most one `301/302/303/307/308` redirect hop explicitly: enforce `https://`, strip `Authorization` (and `Cookie`), reject loopback/link-local/metadata/unspecified IPs (including IPv4-mapped IPv6 equivalents) while allowing RFC 1918 enterprise blob stores (such as internal MinIO), and cap the streamed compressed ZIP payload at `50 MiB` (`52,428,800` bytes) alongside the existing `20 MiB` per-entry uncompressed limit.
+  3. Resolve custom CA bundles strictly from runner-host environment variables (`CODEMENDER_GITHUB_CA_BUNDLE` -> `REQUESTS_CA_BUNDLE` -> `CURL_CA_BUNDLE` -> `SSL_CERT_FILE`) via the shared `repohost.rest` append-to-`certifi` `SSLContext` session factory, without modifying `NODE_EXTRA_CA_CERTS` or adding a `ca_bundle_path` input to `action.yml`.
+- **Rationale:**
+  - Call-time resolution prevents GHES `GITHUB_TOKEN` credentials from leaking to `api.github.com` when `repohost.github` is imported before environment overrides are applied (and simplifies hermetic tests).
+  - Reading host CA environment variables keeps Python TLS configuration alongside `NODE_EXTRA_CA_CERTS` and `GIT_SSL_CAINFO` on the runner host, avoiding a workflow-controlled path input that could be misconfigured per repository.
+  - Permitting RFC 1918 addresses on the single artifact redirect hop supports on-premises GHES Actions blob stores (such as MinIO) while still blocking loopback and cloud metadata SSRF targets and preventing credential leakage to pre-signed external URLs.
+- **Alternatives Considered:**
+  - *Adding a `ca_bundle_path` input on `action.yml`:* Rejected because runner administrators already configure TLS trust on the runner host for the Actions runtime (`NODE_EXTRA_CA_CERTS`) and Git (`GIT_SSL_CAINFO`); duplicating it per workflow increases configuration sprawl.
+  - *Blocking all RFC 1918 addresses on artifact redirects:* Rejected because private GHES deployments commonly store Actions artifacts on internal RFC 1918 object storage.
+
+### Decision 9: GHES Composite Action Compatibility, SARIF Outputs & Customer-Owned Workflows {#decision-9}
+
+**Implements:** [REQ-0002](spec.md#req-0002), [REQ-0004](spec.md#req-0004), [REQ-0006](spec.md#req-0006), [REQ-0011](spec.md#req-0011)
+
+- **Choice:**
+  1. In `codemender/cicd/.github/actions/codemender/action.yml`, branch artifact upload on `github.server_url`: `actions/upload-artifact@v4` on `https://github.com`, and `actions/upload-artifact@v3` on GHES (keeping identical conditions, names, paths, and retention settings).
+  2. Expose `output_dir` and `sarif_path` under `outputs:` on `codemender/cicd/.github/actions/codemender/action.yml` (setting `sarif_path` to `""` when skipped or absent) as a thin, vendor-neutral Zone 1 seam for downstream SIEM or data-lake upload steps.
+  3. Unify `actions/setup-python` to one version across `.github/workflows/codemender-cicd-scan.yml` and `codemender/cicd/.github/actions/codemender/action.yml` (eliminating the existing `v7.1.0` vs. `v5` mismatch).
+  4. Keep `codemender-cicd-scan.yml` free of `runs-on` parameterization and `scripts/set-fork-owner.sh` free of `--runs-on`; self-hosted and GHES customers own thin wrapper workflows invoking `codemender/cicd/.github/actions/codemender` directly. Extend `scripts/set-fork-owner.sh` only to parse GHES HTTPS and SSH remote URLs (including custom SSH ports).
+- **Rationale:**
+  - `@actions/artifact` v2+ (`actions/upload-artifact@v4`) raises `GHESNotSupportedError` on GHES 3.14–3.20; conditional branching keeps `github.com` on `@v4` without breaking GHES.
+  - Exposing `sarif_path` and `output_dir` avoids embedding vendor-specific SIEM or data-lake upload code in the composite action.
+  - Customer-owned wrapper workflows support multi-label `runs-on` arrays, custom runner groups, and downstream upload steps without bloating the example scan workflow.
+- **Alternatives Considered:**
+  - *Parameterizing `runs-on` in `codemender-cicd-scan.yml` and adding `--runs-on` to `scripts/set-fork-owner.sh`:* Rejected because `runs-on` inputs add YAML complexity, handle multi-label arrays poorly, and do not satisfy customers who also append custom Zone 1 steps (such as SARIF export).
+  - *Pinning `actions/upload-artifact@v3` on `github.com` as well:* Rejected because `github.com` deprecates `@v3` in favor of `@v4`.
+
 ---
 
 ## Risks and Mitigations
@@ -199,6 +235,9 @@ flowchart TD
 | **Private fork in `Org B` fails to load internal composite action across repos** | Medium | Document in `codemender/cicd/.github/SETUP.md` and `scripts/set-fork-owner.sh` output that private/internal forks must enable *Settings $\rightarrow$ Actions $\rightarrow$ General $\rightarrow$ Access $\rightarrow$ Accessible from repositories in the organization*. |
 | **Unconfigured repositories in an org blocked when Org Ruleset is enabled org-wide** | High | Customer-facing workflows in `.github/workflows/*` run a pre-flight configuration check that verifies required cloud credentials, emitting a notice and exiting `0` when unconfigured. |
 | **Mixed-case GitHub organization/user names rejected by `docker pull`** | Low | Normalize image references to lowercase prior to `docker login` and `docker pull`. |
+| **`actions/upload-artifact@v4` fails with `GHESNotSupportedError` on GHES 3.14–3.20** | High | Select `actions/upload-artifact@v3` whenever `github.server_url != 'https://github.com'` while keeping `@v4` on `github.com`. |
+| **Multiple `actions/setup-python` versions complicate `actions-sync` mirroring on restricted-egress GHES** | Medium | Unify `actions/setup-python` to one version across the scan workflow and composite action. |
+| **Node.js actions fail TLS verification against internal GHES PKI even when Python succeeds** | Medium | Document that runner administrators configure `NODE_EXTRA_CA_CERTS` (for Node.js actions) alongside host-level `CODEMENDER_GITHUB_CA_BUNDLE` / `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE` (for Python); the composite action does not mutate `NODE_EXTRA_CA_CERTS`. |
 
 ---
 

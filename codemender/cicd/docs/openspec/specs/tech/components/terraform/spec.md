@@ -33,15 +33,24 @@ with a single `terraform/terraform.tfvars` file. Under the hood, root
 `terraform/` composes:
 
 1. `terraform/modules/wif/`: Repo-host-agnostic Google Cloud Workload Identity
-   Federation (WIF) Pool, OIDC Provider, and mode-aware Caller Service Account
-   IAM (`hashicorp/google` provider only).
-1. `terraform/modules/github/`: GitHub OIDC trust scoping (`oidc_issuer_uri`,
-   `oidc_attribute_mapping`, `oidc_attribute_condition`, and
-   `wif_principal_subpaths`) and
-   optional GitHub repository secret, variable, and label bootstrap
-   (`integrations/github` provider only).
+   Federation (WIF) Pool, OIDC Provider (with optional offline JWKS and allowed
+   audiences), and mode-aware Caller Service Account IAM (`hashicorp/google`
+   provider only).
+1. `terraform/modules/github/`: GitHub (`github.com` and GHES) OIDC trust
+   scoping (`oidc_issuer_uri`, `oidc_attribute_mapping`,
+   `oidc_attribute_condition`, and `wif_principal_subpaths`) and optional GitHub
+   repository secret, variable, and label bootstrap (`integrations/github`
+   provider only; no separate `terraform/modules/ghes/` duplicate).
+1. `terraform/modules/gitlab/`: GitLab OIDC trust scoping and CI/CD variable
+   bootstrap (`gitlabhq/gitlab` provider only; see
+   [Terraform (GitLab) Component Specification](../terraform-gitlab/spec.md)).
 1. `terraform/modules/gcp/` (when `var.execution_mode == "cloud_run"`): Cloud
    Run Jobs, Artifact Registry, optional Cloud Build and VPC/NAT egress, GCS transit/reports bucket, and runtime Service Accounts.
+
+For enterprise and hybrid deployments that want to deploy shared Core GCP
+infrastructure once and isolate private VCS or IdP federation states,
+`terraform/examples/ghes/{core-gcp,vcs-ghes}/` provides a two-tier split example
+blueprint composing the same child modules without breaking root `terraform/`.
 
 Governed by `var.execution_mode` (`"local"` or `"cloud_run"`):
 
@@ -103,17 +112,21 @@ per-platform modules under `terraform/modules/<platform>/`:
      - `terraform/modules/github/` (`github.tf`, `outputs.tf`, `provider.tf`,
        `variables.tf`, `tests/github_test.tftest.hcl`), declaring only
        `integrations/github` in `required_providers` and owning GitHub
-       repository normalization, GitHub OIDC trust scoping outputs, and GitHub
-       repository secrets, variables, and labels.
+       (`github.com` and GHES) repository normalization, GitHub OIDC trust
+       scoping outputs, and GitHub repository secrets, variables, and labels.
+       `terraform/modules/` MUST remain organized strictly by provider (`gcp`,
+       `wif`, `github`, `gitlab`) and MUST NOT add a duplicate
+       `terraform/modules/ghes/` child module.
      - `terraform/modules/gcp/` (`apis.tf`, `compute.tf`, `iam.tf`,
        `outputs.tf`, `provider.tf`, `storage.tf`, `variables.tf`, `vpc.tf`,
        `tests/*.tftest.hcl`).
-     - Optional additional platform child modules under
-       `terraform/modules/<platform>/`.
+     - `terraform/modules/gitlab/` and optional additional provider child
+       modules under `terraform/modules/<platform>/`.
    - Child modules under `terraform/modules/*` MUST NOT declare concrete
      `provider` blocks; they MUST declare only `required_version` (`>= 1.9.0`)
      and `required_providers`. Concrete `provider` blocks MUST live only in
-     root `terraform/provider.tf`.
+     root `terraform/provider.tf` (or standalone example roots such as
+     `terraform/examples/ghes/{core-gcp,vcs-ghes}/` per [REQ-0010](#req-0010)).
 1. **Automatic Host Activation:**
    - Root `terraform/` MUST activate each repository host strictly from its
      configured input variables:
@@ -158,9 +171,10 @@ per-platform modules under `terraform/modules/<platform>/`:
      `target_github_repositories` or any fallback logic between multiple list
      variables.
    - Entries in `var.github_repositories` MAY be formatted as `"repo"`,
-     `"owner/repo"`, or `http(s)://github.com/owner/repo(.git)` URLs (and
-     `var.github_owner` URL prefixes and trailing `/` MUST likewise be stripped).
-     `terraform/modules/github` MUST normalize each entry into:
+     `"owner/repo"`, or arbitrary `http(s)://<host>/owner/repo(.git)` URLs
+     (including `github.com` and GHES hosts, per [REQ-0009](#req-0009);
+     `var.github_owner` URL prefixes and trailing `/` MUST likewise be
+     stripped). `terraform/modules/github` MUST normalize each entry into:
      - Canonical `"owner/repo"` repository paths (exported as `full_repo_names`)
        for GitHub OIDC `attribute_condition` and per-repository principal
        subpaths.
@@ -169,7 +183,9 @@ per-platform modules under `terraform/modules/<platform>/`:
    - `terraform/modules/github` MUST support `var.github_scope_type` values of
      `"org"`, `"user"`, and `"repositories"` and export OIDC outputs consumed
      by `module.wif`:
-     - `oidc_issuer_uri = "https://token.actions.githubusercontent.com"`
+     - `oidc_issuer_uri`, derived per [REQ-0009](#req-0009) (defaulting to
+       `"https://token.actions.githubusercontent.com"` on `github.com` or
+       `"<normalized_server_url>/_services/token"` on GHES, unless overridden).
      - `oidc_attribute_mapping` mapping `google.subject`, `attribute.actor`,
        `attribute.repository`, and `attribute.repository_owner`.
      - `oidc_attribute_condition`:
@@ -237,10 +253,13 @@ GitHub provider authentication variables:
      MUST fail Terraform validation with a descriptive error message.
 1. **`var.github_repositories` & `var.github_owner` Validation:**
    - Type: `list(string)`, default: `[]`.
-   - GitHub is active whenever any non-sensitive GitHub identity or repository
-     input is non-default: `var.github_owner`, `var.github_repositories`, or
-     `var.github_scope_type` (excluding sensitive GitHub auth variables so host
-     activation keys are never tainted at plan time).
+   - GitHub is active whenever any non-sensitive GitHub identity, repository,
+     or host input is non-default: `var.github_owner`,
+     `var.github_repositories`, `var.github_scope_type`,
+     `var.github_server_url` (normalized != `"https://github.com"`),
+     `var.github_api_base_url`, or `var.github_oidc_issuer_uri` (excluding
+     sensitive GitHub auth variables so host activation keys are never tainted
+     at plan time).
    - When GitHub is active, `var.github_repositories` MUST contain at least one
      repository if `var.github_scope_type == "repositories"`. When
      `var.github_scope_type` is `"org"` or `"user"`, `var.github_repositories`
@@ -290,8 +309,9 @@ GitHub provider authentication variables:
      - `var.github_app_pem_file` (`string`, `default = ""`, `sensitive = true`)
      - `var.github_mgmt_token` (`string`, `default = null`, `sensitive = true`)
    - Root `terraform/provider.tf` MUST normalize `var.github_owner` by
-     stripping `http(s)://github.com/` prefixes and trailing slashes, setting
-     `owner = null` when empty.
+     stripping arbitrary `http(s)://<host>/` prefixes and trailing slashes
+     (per [REQ-0009](#req-0009)), setting `owner = null` when empty, and MUST
+     configure `base_url` per [REQ-0009](#req-0009) when GitHub is active.
    - Root `terraform/provider.tf` MUST accept either a file path (`~` expanded)
      or inline PEM text in `var.github_app_pem_file`.
    - When GitHub is inactive, root Terraform MUST ignore unused GitHub inputs
@@ -572,11 +592,15 @@ Section 3):
      1. **Section 3: Configure Repo Host** (introductory header instructing
         operators to configure the subsection(s) for their repository host):
         - **Section 3.1: GitHub Configuration:** `github_scope_type`,
-          `github_owner`, the single `github_repositories` list, a summary of
-          bootstrapped repository secrets, variables, and labels, ambient
-          `gh auth login` or `GITHUB_TOKEN` default auth, and the explicit
-          `github_mgmt_token` override alongside root `github_app_*` support
-          in [REQ-0002](#req-0002).
+          `github_owner`, the single `github_repositories` list, optional GHES
+          and OIDC settings (`github_server_url`, `github_api_base_url`,
+          `github_oidc_issuer_uri`, `github_oidc_jwks_json`,
+          `github_oidc_allowed_audiences`), a summary of bootstrapped
+          repository secrets, variables, and labels (with `gh --hostname`
+          guidance in `next_step_private_key_injection` on GHES per
+          [REQ-0009](#req-0009)), ambient `gh auth login` or `GITHUB_TOKEN`
+          default auth, and the explicit `github_mgmt_token` override alongside
+          root `github_app_*` support in [REQ-0002](#req-0002).
         - **Section 3.2: GitLab Configuration** (optional `gitlab` object with
           `url`, `allowed_group_ids`, and `allowed_project_ids`, plus
           `GITLAB_TOKEN` and post-apply manual setup notes).
@@ -619,6 +643,11 @@ hermetic `terraform test` suites:
         rejection of `"global"` or empty `gcp_region` in `cloud_run` mode for
         any active host, and multi-host root composition with GitHub and GitLab
         active together.
+     1. GHES host configuration (non-default `github_server_url` activating
+        GitHub, derived `base_url` and `/_services/token` issuer, override
+        precedence, arbitrary-host URL stripping, and forwarding
+        `github_oidc_jwks_json` / `github_oidc_allowed_audiences` strictly to
+        `module.wif["github"]`).
    - `terraform/tests/root_gcp_test.tftest.hcl` (excluded in local-mode
      distribution stripping alongside `terraform/modules/gcp/`,
      `terraform/gcp.tf`, and `terraform/gcp_override.tf`) MUST pass
@@ -647,6 +676,10 @@ hermetic `terraform test` suites:
         when `execution_mode = "cloud_run"` and `gcs_transit_bucket_name = ""`,
         `expect_failures = [var.execution_mode]` on invalid mode, empty
         `oidc_attribute_condition`, and wildcard `wif_principal_subpaths`).
+     1. Offline JWKS & allowed audiences (`oidc_jwks_json` inline and file path
+        canonicalization, `oidc_allowed_audiences`, and precondition rejections
+        for empty or `> 8` keys, non-RSA/EC `kty`, duplicate `kid`, private key
+        fields, and X.509 fields).
 1. **GitHub Child Module Hermetic Test Suite
    (`terraform/modules/github/tests/github_test.tftest.hcl`):**
    - MUST pass `terraform test` offline using only `mock_provider "github"`
@@ -666,9 +699,19 @@ hermetic `terraform test` suites:
         missing `github_owner` when required, and
         `expect_failures = [var.gcs_transit_bucket_name]` when
         `execution_mode = "cloud_run"` and `gcs_transit_bucket_name = ""`).
+     1. GHES host configuration (`github_server_url` derivation of
+        `<host>/_services/token`, `github_api_base_url` / `oidc_issuer_uri`
+        overrides, invalid/non-HTTPS URL rejections, arbitrary-host URL
+        stripping, and `gh --hostname` guidance in
+        `next_step_private_key_injection`).
 1. **GCP Child Module Hermetic Test Suites
    (`terraform/modules/gcp/tests/*.tftest.hcl`):**
    - MUST pass `terraform test` offline in `terraform/modules/gcp`.
+1. **Split GHES Example Offline Validation
+   (`terraform/examples/ghes/{core-gcp,vcs-ghes}/`):**
+   - Both `terraform/examples/ghes/core-gcp` and
+     `terraform/examples/ghes/vcs-ghes` MUST pass
+     `terraform init -backend=false && terraform validate` offline.
 
 #### Scenario: Running `terraform test` Across Root and Child Modules
 
@@ -679,3 +722,200 @@ hermetic `terraform test` suites:
   `terraform/modules/wif`, `terraform/modules/github`, and
   `terraform/modules/gcp`
 - **THEN** all test suites pass with 0 failures.
+
+______________________________________________________________________
+
+### REQ-0008: Repo-Host-Agnostic Offline JWKS & Allowed Audiences (`terraform/modules/wif/`) {#req-0008}
+
+To support private VCS or identity providers whose OIDC discovery endpoints are
+not reachable from Google Cloud (without adding vendor-specific dependencies to
+`terraform/modules/wif/`):
+
+1. **Optional Non-Sensitive `var.oidc_jwks_json`:**
+   - `terraform/modules/wif/variables.tf` MUST define `var.oidc_jwks_json`
+     (`type = string`, `default = null`, `sensitive = false`, because a JWKS
+     contains public verification keys only).
+   - When `var.oidc_jwks_json` is `null` or empty/whitespace-only, the OIDC
+     provider MUST omit `jwks_json` (`null`) so Google Cloud uses live OIDC
+     discovery.
+   - When non-empty, `terraform/modules/wif` MUST accept either inline JSON text
+     or a readable file path (`~` expanded via `pathexpand`) and pass compact
+     canonical JSON (`jsonencode(jsondecode(...))`) to `oidc.jwks_json`.
+1. **Fail-Closed JWKS Preconditions:**
+   - When `var.oidc_jwks_json` is supplied, `lifecycle` `precondition` checks on
+     the OIDC provider resource MUST reject the plan if:
+     - the input is invalid JSON or lacks a non-empty `keys` list;
+     - `keys` contains more than `8` entries;
+     - any key has a `kty` other than `"RSA"` or `"EC"`;
+     - two or more keys share the same `kid` value;
+     - any key contains private or symmetric key fields (`d`, `p`, `q`, `dp`,
+       `dq`, `qi`, `oth`, `k`); or
+     - any key contains X.509 fields (`x5c`, `x5t`, `x5t#S256`), emitting an
+       actionable error message instructing the operator to strip those fields
+       (for example with `jq`).
+1. **Optional `var.oidc_allowed_audiences`:**
+   - `terraform/modules/wif/variables.tf` MUST define
+     `var.oidc_allowed_audiences` (`type = list(string)`, `default = []`),
+     rejecting empty or whitespace-only audience entries.
+   - When non-empty, `oidc.allowed_audiences` MUST be set to that list; when
+     empty, it MUST be omitted (`null`) to retain Google Cloud's default STS
+     audience.
+1. **Root `terraform/` Forwarding Without Cross-Host Collision:**
+   - Because root `terraform/` can activate multiple hosts (`github` and
+     `gitlab`), root `terraform/variables.tf` MUST expose optional
+     `var.github_oidc_jwks_json` (`string`, `default = null`, `sensitive = false`)
+     and `var.github_oidc_allowed_audiences` (`list(string)`, `default = []`),
+     forwarding them strictly to `module.wif["github"]` and never to
+     `module.wif["gitlab"]`.
+
+#### Scenario: Accepting Valid Offline JWKS and Allowed Audiences
+
+- **GIVEN** `terraform/modules/wif` is configured with `var.oidc_jwks_json` set
+  to a valid pretty-printed RSA/EC public JWKS (inline JSON or file path) with
+  distinct `kid` values and `<= 8` keys, and
+  `var.oidc_allowed_audiences = ["https://iam.googleapis.com/..."]`
+- **WHEN** `terraform plan` executes
+- **THEN** the OIDC provider's `jwks_json` is populated with compact canonical
+  JSON and `allowed_audiences` matches the supplied list
+- **AND** when both are omitted, both attributes remain `null` (live discovery).
+
+#### Scenario: Rejecting Unsafe or Unsupported Offline JWKS Documents
+
+- **GIVEN** `var.oidc_jwks_json` contains an empty `keys` list, `9` keys, a key
+  with `kty = "oct"`, duplicate `kid` values, a private field (such as `d` or
+  `k`), or an X.509 field (`x5c`, `x5t`, or `x5t#S256`)
+- **WHEN** `terraform plan` executes
+- **THEN** plan precondition validation MUST fail without provisioning or
+  updating the OIDC provider.
+
+______________________________________________________________________
+
+### REQ-0009: GHES Host Configuration & Root Backward Compatibility (`terraform/modules/github/` & `terraform/`) {#req-0009}
+
+To configure private GHES 3.14+ alongside `github.com` using the single
+`terraform/modules/github/` child module (without introducing
+`terraform/modules/ghes/`):
+
+1. **Host & Override Inputs With Strict HTTPS Validation:**
+   - Both root `terraform/` and `terraform/modules/github/` MUST expose optional
+     `var.github_server_url` (`type = string`, `default = "https://github.com"`).
+   - Both MUST expose optional `var.github_api_base_url` (`type = string`,
+     `default = ""`). For optional OIDC issuer overrides,
+     `terraform/modules/github/` MUST expose `var.oidc_issuer_uri`
+     (`type = string`, `default = ""`) and root `terraform/` MUST expose
+     `var.github_oidc_issuer_uri` (`type = string`, `default = ""`) to avoid
+     colliding with other hosts in root `terraform/`.
+   - `var.github_server_url` and any non-empty `github_api_base_url`,
+     `oidc_issuer_uri`, or `github_oidc_issuer_uri` MUST pass strict `https://`
+     validation: rejecting `http://` or other schemes, missing hostnames,
+     embedded userinfo (`@`), query strings (`?`), fragments (`#`), and
+     whitespace. `github_server_url` MUST be normalized by trimming whitespace,
+     lowercasing scheme and hostname, and stripping trailing slashes.
+1. **Derived Provider `base_url` & OIDC Issuer URI:**
+   - When normalized `github_server_url == "https://github.com"`:
+     - `provider "github"` MUST leave `base_url = null` unless
+       `github_api_base_url` is set.
+     - `module.github.oidc_issuer_uri` MUST default to
+       `"https://token.actions.githubusercontent.com"` unless overridden.
+   - When normalized `github_server_url != "https://github.com"` (GHES):
+     - `provider "github"` (when GitHub is active) MUST set
+       `base_url = "<normalized_server_url>/api/v3/"` (including the trailing
+       slash expected by `integrations/github`) unless overridden by
+       `github_api_base_url`.
+     - `module.github.oidc_issuer_uri` MUST default to
+       `"<normalized_server_url>/_services/token"` unless overridden.
+   - `terraform/modules/github` MUST export the derived `github_api_base_url`
+     (null/empty on `github.com` unless overridden, or
+     `"<normalized_server_url>/api/v3/"` on GHES) alongside `oidc_issuer_uri` so
+     root and standalone callers share the same derivation.
+1. **Arbitrary-Host Owner & Repository URL Stripping:**
+   - Both root `terraform/` and `terraform/modules/github/` MUST strip any
+     `http(s)://<host>/` prefix (including GHES hostnames and optional ports),
+     trailing `/`, and `.git` suffix when normalizing `var.github_owner` and
+     entries in `var.github_repositories`, while preserving backward
+     compatibility for `"repo"`, `"owner/repo"`, and
+     `https://github.com/owner/repo(.git)` inputs.
+1. **`gh --hostname` Guidance:**
+   - When normalized `github_server_url != "https://github.com"`,
+     `next_step_private_key_injection` MUST include `gh` enterprise-host
+     guidance targeting the GHES hostname (showing `--hostname <host>` for
+     `gh auth login` and targeting `<host>` when running `gh secret set`, such
+     as `--repo "<host>/<owner>/<repo>"` or `GH_HOST=<host>`).
+1. **Backward Compatibility:**
+   - Existing `github.com` `terraform.tfvars` files and state MUST continue to
+     plan cleanly with zero required edits and zero resource recreation.
+
+#### Scenario: Deriving GHES Provider Endpoint, OIDC Issuer, and Arbitrary-Host Normalization
+
+- **GIVEN** `github_server_url = "https://GHES.example.com/"`,
+  `github_owner = "https://ghes.example.com/acme-org/"`,
+  `github_scope_type = "repositories"`, and
+  `github_repositories = ["repo-a", "https://ghes.example.com:8443/acme-org/repo-b.git"]`
+- **WHEN** `terraform plan` executes
+- **THEN** `github_api_base_url` derives `"https://ghes.example.com/api/v3/"`,
+  `oidc_issuer_uri` derives `"https://ghes.example.com/_services/token"`,
+  `full_repo_names` resolves to `["acme-org/repo-a", "acme-org/repo-b"]`,
+  `short_repo_names` resolves to `["repo-a", "repo-b"]`, and
+  `next_step_private_key_injection` includes `--hostname ghes.example.com`
+  guidance.
+
+#### Scenario: Rejecting Non-HTTPS `github_server_url` and Preserving `github.com` Defaults
+
+- **GIVEN** `github_server_url = "http://ghes.example.com"` or
+  `"https://user@ghes.example.com"`
+- **WHEN** `terraform plan` executes
+- **THEN** validation MUST fail
+- **AND** when `github_server_url` is omitted, `oidc_issuer_uri` MUST remain
+  `"https://token.actions.githubusercontent.com"` and `provider "github"`
+  `base_url` MUST remain `null`.
+
+______________________________________________________________________
+
+### REQ-0010: Two-Tier Split Core GCP & VCS Federation Example (`terraform/examples/ghes/`) {#req-0010}
+
+While root `terraform/` remains the backward-compatible quickstart entrypoint
+([REQ-0001](#req-0001)), the repository MUST provide a two-tier split example
+blueprint under `terraform/examples/ghes/` demonstrating how enterprise and
+hybrid deployments separate shared Core GCP infrastructure from isolated
+per-host VCS/IdP federation states:
+
+1. **Core GCP Stack (`terraform/examples/ghes/core-gcp/`):**
+   - Composes `terraform/modules/gcp` once in its own Terraform state with zero
+     VCS provider dependencies or host-specific variables, and exports the
+     outputs required by downstream federation stacks (`reports_bucket_name`,
+     `runner_job_name`, `region`, and `runner_service_account_email`).
+1. **Per-Host GHES Federation Stack (`terraform/examples/ghes/vcs-ghes/`):**
+   - Composes `terraform/modules/wif` (exposing optional `oidc_jwks_json` and
+     `oidc_allowed_audiences` per [REQ-0008](#req-0008)) and
+     `terraform/modules/github` (exposing `github_server_url` and optional
+     overrides per [REQ-0009](#req-0009)) in its own Terraform state, consuming
+     the Core GCP stack's outputs as inputs (or remote state) without owning or
+     instantiating `terraform/modules/gcp`.
+1. **Dedicated WIF Pool Isolation Per Host:**
+   - Because Google Cloud IAM evaluates `principalSet://` bindings at the
+     Workload Identity **Pool** level rather than the provider level,
+     `terraform/examples/ghes/vcs-ghes/` MUST configure GHES-distinct default
+     identifiers (`gcp_wif_pool_id`, `gcp_wif_provider_id`, and
+     `gcp_service_account_id`) rather than reusing the `github.com`
+     `codemender-wif-*` defaults, and MUST document that each federated host
+     (for example, `github.com` alongside private GHES, or multiple GHES
+     instances) requires its own Terraform state and dedicated WIF pool so
+     matching organization names on different hosts cannot share IAM bindings.
+1. **Standalone Example Hygiene:**
+   - Concrete `provider` blocks MUST live only inside each example root
+     (`core-gcp/` and `vcs-ghes/`), never inside `terraform/modules/*`, and
+     both example directories MUST pass
+     `terraform init -backend=false && terraform validate` offline.
+
+#### Scenario: Split Core GCP and GHES Federation Examples Isolate State and WIF Pools
+
+- **GIVEN** an operator deploys `terraform/examples/ghes/core-gcp/` once and
+  attaches `terraform/examples/ghes/vcs-ghes/` targeting a private GHES host
+  alongside an existing `github.com` deployment in the same GCP project
+- **WHEN** `terraform init -backend=false && terraform validate` runs on both
+  example directories
+- **THEN** both directories validate cleanly offline, `core-gcp/` declares zero
+  VCS providers, `vcs-ghes/` consumes the shared Core GCP outputs without
+  instantiating `module.gcp`, and `vcs-ghes/` uses distinct
+  `gcp_wif_pool_id`, `gcp_wif_provider_id`, and `gcp_service_account_id`
+  defaults separate from `codemender-wif-*`.

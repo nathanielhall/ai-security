@@ -21,7 +21,7 @@ sdd_extends: NONE
 
 ## Overview
 
-This specification defines the functional requirements, lifecycle state machine, error handling, cancellation semantics, and dependency injection boundaries for the CodeMender Generic CI Workflow Engine, the `RepoHost` adapter contract, and delayed `verify` SARIF hydration via `ArtifactStore`.
+This specification defines the functional requirements, lifecycle state machine, error handling, cancellation semantics, shared private VCS HTTPS transport and custom CA trust rules, and dependency injection boundaries for the CodeMender Generic CI Workflow Engine, the `RepoHost` adapter contract, and delayed `verify` SARIF hydration via `ArtifactStore`.
 
 Historically, outer CI workflow orchestration was implemented in a single-provider runner module, tightly coupling differential vulnerability scanning, parallel fix execution, and verification to GitHub Actions runtime APIs, environment variables, and comment formatting. This specification decouples the core CI workflow into a host-agnostic orchestration engine parameterized by two core dependency injection seams:
 1. **`RepoHost`**: Abstracts platform-specific PR/MR metadata discovery, comment posting, review suggestion placement, commit status updates, and CI step output writing.
@@ -229,3 +229,57 @@ The sticky summary MUST display each finding's severity as a human-readable labe
 #### Scenario: Missing, invalid, or rule-only scores
 - **WHEN** a SARIF result has no `properties.security-severity`, has a value of `"high"`, `"0.0"`, `"11"`, or `true`, or carries a score only on its rule descriptor
 - **THEN** the summary Severity cell MUST read `Not reported`.
+
+---
+
+### REQ-0012: Strict HTTPS Endpoint Validation, Redirect Blocking & Path-Prefix Pagination {#req-0012}
+
+Shared HTTP transport helpers consumed by repository host adapters MUST enforce strict HTTPS endpoint normalization, block automatic redirects on standard REST calls, and confine pagination links to the configured API path prefix:
+
+1. **HTTPS Endpoint Validation & Normalization:** Every configured repository host or API base URL MUST use the `https://` scheme and declare a non-empty hostname (with an optional valid port). The validator MUST reject URLs that use `http://` or any non-`https` scheme, omit a hostname, specify an invalid port, or contain embedded userinfo (`user@` or `user:pass@`), query strings (`?`), fragments (`#`), whitespace, or control characters. Valid URLs MUST be normalized by trimming surrounding whitespace, lowercasing scheme and hostname, and stripping trailing slashes.
+2. **Redirect Blocking on Standard REST Calls:** Standard repository host REST requests (reads and writes) MUST NOT follow HTTP `3xx` redirects automatically and MUST fail closed with `RepoHostError` (with configured tokens scrubbed) when a `3xx` response is returned. Any host adapter that permits a bounded download redirect (such as [GitHub REQ-0009](../github/spec.md#req-0009)) MUST handle that hop explicitly and MUST NOT forward repository host authorization credentials.
+3. **Origin & API Path-Prefix Pagination Guard:** When following `Link` `rel="next"` pagination URLs, `repohost` MUST enforce both normalized origin equality (`scheme`, `hostname`, effective `port`) and API path-prefix matching against the normalized API base URL, failing closed with `RepoHostError` on any mismatch or when the pagination page limit is exceeded:
+   - When the normalized API base URL contains a non-empty path (such as `/api/v3` or `/api/v4`), the next page URL's path MUST equal that prefix or begin with `<prefix>/` (rejecting sibling prefixes such as `/api/v30/...` or paths outside the API prefix).
+   - When the normalized API base URL has no path component (such as `https://api.github.com`), any absolute path starting with `/` on the same normalized origin is permitted.
+
+#### Scenario: Rejecting insecure or malformed endpoint URLs
+- **GIVEN** a caller configures a repository host or API base URL of `http://vcs.example.com/api/v3`, `https://user:pass@vcs.example.com/api/v3`, `https://vcs.example.com/api/v3?foo=1`, or `https://vcs.example.com/api/v3#frag`
+- **WHEN** URL validation runs
+- **THEN** validation MUST fail closed without issuing an HTTP request
+- **AND** `https://VCS.EXAMPLE.COM/api/v3/` MUST normalize to `https://vcs.example.com/api/v3`.
+
+#### Scenario: Rejecting cross-prefix pagination links and unexpected redirects
+- **GIVEN** a paginated REST call against `https://vcs.example.com/api/v3`
+- **WHEN** the server returns `Link: <https://vcs.example.com/api/v30/items?page=2>; rel="next"`, a cross-origin `Link` URL, or an HTTP `302` redirect
+- **THEN** the helper MUST NOT follow the target URL and MUST raise a token-scrubbed `RepoHostError`.
+
+---
+
+### REQ-0013: Fail-Closed Custom CA Bundle Trust {#req-0013}
+
+Shared HTTP session construction MUST support custom CA PEM bundles for internal-PKI repository hosts without permitting TLS verification bypasses, workspace-injected certificates, or loss of default public root trust:
+
+1. **Default Public Trust:** When no custom CA bundle value is supplied (`None`), sessions MUST verify TLS certificates against the default `certifi` public root store.
+2. **Canonicalization & Fail-Closed Validation:** When a custom CA bundle value is supplied, the session factory MUST canonicalize the path (resolving symlinks and relative segments) before reading and MUST fail closed on any invalid value, including:
+   - booleans or boolean strings (case-insensitive `true`, `false`, `0`, `1`, `yes`, `no`);
+   - empty or whitespace-only strings;
+   - paths that do not exist, are directories or non-regular files, or cannot be read;
+   - files containing no valid PEM certificate; or
+   - paths whose canonical target equals or resides inside `$GITHUB_WORKSPACE` or `$CI_PROJECT_DIR` (when those environment variables are set and non-empty).
+   TLS certificate verification MUST NOT be disabled under any configuration.
+3. **Append onto Default Public Roots:** When a valid custom CA PEM bundle is supplied, the session factory MUST append its certificates onto the default `certifi` public root store rather than replacing `certifi` roots, so HTTPS connections to both the internal-PKI host and publicly trusted endpoints (such as cloud APIs or publicly trusted blob-storage redirects) succeed within the same session.
+
+#### Scenario: Rejecting workspace-local CA paths and boolean strings
+- **GIVEN** `$GITHUB_WORKSPACE` is set to `/runner/work/repo`
+- **WHEN** a caller requests a session with a CA path of `/runner/work/repo/ca.pem`, a symlink outside the workspace whose target resolves to `/runner/work/repo/ca.pem`, or the string `"false"`
+- **THEN** session creation MUST fail closed without constructing a session or disabling TLS verification.
+
+#### Scenario: Rejecting a missing custom CA file
+- **GIVEN** a caller requests a session with a CA path pointing to a nonexistent file
+- **WHEN** session creation runs
+- **THEN** it MUST fail closed with an error rather than silently falling back to the default root store.
+
+#### Scenario: Appending custom PEM preserves public root trust
+- **GIVEN** a valid custom CA PEM file residing outside `$GITHUB_WORKSPACE` and `$CI_PROJECT_DIR`
+- **WHEN** a session is constructed with that CA bundle
+- **THEN** the session's trust store MUST contain both the default `certifi` public roots and the custom CA certificate.

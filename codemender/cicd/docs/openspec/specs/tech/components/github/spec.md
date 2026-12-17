@@ -21,7 +21,12 @@ sdd_extends: docs/openspec/specs/tech/components/repohost/spec.md
 
 ## Overview
 
-This specification defines the customer repository distribution requirements, GitHub deployment models, workspace-vs-action package resolution behavior, cross-repository composite action and container image resolution, private fork ownership configuration (`scripts/set-fork-owner.sh` / `make init-fork`), pure-YAML split composite action security, pull request and `@codemender verify` workflow triggers, `GitHubRepoHost` REST realization, and `GitHubActionsArtifactStore` artifact lookup for `codemender-runner`.
+This specification defines the customer repository distribution requirements, GitHub deployment models, workspace-vs-action package resolution behavior, cross-repository composite action and container image resolution, private fork ownership configuration (`scripts/set-fork-owner.sh` / `make init-fork`), pure-YAML split composite action security, pull request and `@codemender verify` workflow triggers, `GitHubRepoHost` REST realization, `GitHubActionsArtifactStore` artifact lookup, and private GitHub Enterprise Server (GHES 3.14+) support in Cloud Run mode (`codemender/cicd/.github/actions/codemender`) for `codemender-runner`.
+
+The following are explicitly out of scope for GHES support in this specification:
+- **GitHub Enterprise Cloud (GHEC) Data Residency** (`*.ghe.com` / `api.<tenant>.ghe.com`).
+- **Local container mode (`codemender-local`)** on GHES (including `containers.<host>` registry handling and local Docker CA bind mounts).
+- **Deprecated `branches.py`** (remains untouched and outside GHES routing).
 
 With the independently installable Python workspace packages (`packages/{artifactstore,codemender,launcher,repohost}`) and root `.github/` entrypoints ([ADR-0005](../../../../../adr/ADR-0005.md)), `codemender-runner` is distributed and consumed directly through **native GitHub repository forking, Organization Repository Rulesets, `workflow_call` reusable workflows, and cross-repository composite action invocations** across `.github/workflows/*` and `codemender/cicd/.github/actions/*`.
 
@@ -93,6 +98,8 @@ Customer-facing workflows in `.github/workflows/*` MUST support all three GitHub
    - `.github/workflows/codemender-cicd-scan.yml` MUST work when copied as-is into a consumer repository's `.github/workflows/` directory, referencing composite actions through full upstream coordinates (`GoogleCloudPlatform/ai-security/codemender/cicd/.github/actions/<action>@<ref>`, defaulting to `@main`).
    - It is exempt from item 1's `workflow_call` trigger, and it MUST omit monorepo-only self-testing steps (`Set up Python` and workspace package pre-installation) and internal `# Governing:` spec path annotations.
    - It MUST mark consumer-editable fields (the action ref to pin, target `branches`, and required repository variables and secrets) with `TODO` comments, and MAY default the commented local-mode `runner_image` to `${{ vars.CODEMENDER_RUNNER_IMAGE || format('ghcr.io/{0}/codemender-runner:latest', github.repository) }}`.
+5. **Customer-Owned Workflows for Self-Hosted & GHES Runners:**
+   - The monorepo's top-level `codemender-cicd-scan.yml` and the copy-able consumer example `.github/workflows/codemender-cicd-scan.yml` MUST NOT add `runs-on` parameterization. Self-hosted runner and GHES adopters own thin wrapper workflows invoking `codemender/cicd/.github/actions/codemender` directly with their own runner labels.
 
 #### Scenario: Organization Ruleset runs a workflow on a target repository that lacks `codemender/cicd/.github/actions/*`
 - **GIVEN** an Organization Repository Ruleset enforces a workflow from `<owner>/ai-security/.github/workflows/*` on `target-org/service-a`
@@ -153,7 +160,8 @@ To support private or internal organization forks and forks that customize `code
 
 1. **Fork Ownership Helper:**
    - The repository MUST provide a fork ownership configuration utility (`scripts/set-fork-owner.sh` and `make init-fork`) that updates `<owner>/<repo>/codemender/cicd/.github/actions/*` references across `.github/workflows/*` to match the fork's owner and repository name.
-   - The utility MUST accept an explicit `<owner>` or `<owner>/<repo>` argument, or automatically detect `<owner>/<repo>` from the local Git `origin` remote when requested, and apply updates idempotently.
+   - The utility MUST accept an explicit `<owner>` or `<owner>/<repo>` argument, or automatically detect `<owner>/<repo>` from the local Git `origin` remote when requested (including GHES HTTPS and SSH remote URLs, such as `ssh://git@<host>:<port>/<owner>/<repo>.git` with custom SSH ports, in addition to `github.com` remotes), and apply updates idempotently.
+   - The utility MUST NOT add a `--runs-on` flag or rewrite `runs-on` fields in workflow files.
    - If the supplied owner/repository argument is malformed, the utility MUST report an error and exit with a non-zero status code without modifying any workflow files.
 2. **No Terraform Mutation of Tracked Workflow Files:**
    - Infrastructure automation under `terraform/` MUST NOT overwrite or mutate tracked `.github/workflows/*` files in the repository.
@@ -168,6 +176,11 @@ To support private or internal organization forks and forks that customize `code
 - **GIVEN** a caller runs the fork ownership helper with a malformed owner argument containing spaces or invalid path characters
 - **WHEN** input validation runs
 - **THEN** the utility MUST exit with a non-zero status code and leave `.github/workflows/*` unmodified.
+
+#### Scenario: Auto-detecting owner and repository from a GHES SSH remote with a custom port
+- **GIVEN** a fork clone whose Git `origin` remote is `ssh://git@ghes.example.com:2222/acme-corp/ai-security.git`
+- **WHEN** the administrator runs the fork ownership helper with `--auto`
+- **THEN** the utility MUST extract `acme-corp/ai-security` and update `<owner>/<repo>/codemender/cicd/.github/actions/*` references in `.github/workflows/*` without altering `runs-on` values.
 
 ---
 
@@ -188,7 +201,7 @@ To allow composite actions in `codemender/cicd/.github/actions/*` to invoke the 
 ### REQ-0006: Split Pure-YAML Composite Actions, `env:` Hygiene & Backend Routing {#req-0006}
 
 Split pure-YAML (`using: 'composite'`) actions MUST map onto [Launcher](../launcher/spec.md) backends without shell expression injection:
-1. **Split Action Footprints:** `codemender/cicd/.github/actions/codemender/action.yml` (`CODEMENDER_BACKEND=cloudrun`) MUST install `artifactstore`, `codemender`, `launcher[cloudrun]`, and `repohost[github]` skipping Docker/GHCR/gVisor; `codemender/cicd/.github/actions/codemender-local/action.yml` (`CODEMENDER_BACKEND=local`) MUST install base `launcher` (no Cloud Run SDK extras), validate `runner_image` before WIF/gVisor setup, validate `gvisor_release` against `^[0-9]{8}(\.[0-9]+)?$`, verify `runsc` against `.sha512` digests before runtime registration, and pull the caller-supplied runner image (lowercasing `ghcr.io/*` repository paths).
+1. **Split Action Footprints:** `codemender/cicd/.github/actions/codemender/action.yml` (`CODEMENDER_BACKEND=cloudrun`) MUST install `artifactstore`, `codemender`, `launcher[cloudrun]`, and `repohost[github]` skipping Docker/GHCR/gVisor, exposing the Zone 1 outputs and GHES-compatible action versions defined in [REQ-0011](#req-0011) and omitting any `ca_bundle_path` input ([REQ-0010](#req-0010)); `codemender/cicd/.github/actions/codemender-local/action.yml` (`CODEMENDER_BACKEND=local`) MUST install base `launcher` (no Cloud Run SDK extras), validate `runner_image` before WIF/gVisor setup, validate `gvisor_release` against `^[0-9]{8}(\.[0-9]+)?$`, verify `runsc` against `.sha512` digests before runtime registration, and pull the caller-supplied runner image (lowercasing `ghcr.io/*` repository paths).
 2. **Zero Shell Interpolation & Input Defaults:** Bind all `run:`-step `${{ inputs.* }}` strictly via `env:` (never inside `run:`), normalize `CODEMENDER_BACKEND` (`cloudrun` / `cloud_run` default, or `local`), fail fast pre-dispatch when `diff_workers` is outside integer `1..16` (default `8`), disable `fix` on case-insensitive `false`/`0`/`no` and enable on other/empty values (default `true`), warn and fall back to `4` on invalid/`< 1` `max_parallel_fixes`, default post-run `artifact_retention_days` to `3`, and fall back Cloud Run inputs (`cloud_run_region` `us-central1`, `cloud_run_job_name` `codemender-runner`, `gcs_transit_bucket` `codemender-reports-<project>`).
 
 #### Scenario: Cloud Run composite action skips local Docker setup and isolates inputs in `env:`
@@ -211,7 +224,7 @@ Both the monorepo's top-level `codemender-cicd-scan.yml` workflow and the copy-a
 
 ### REQ-0008: `GitHubRepoHost` REST Realization, Fallback Ladder & Interactive Verify Locking {#req-0008}
 
-Extending [RepoHost REQ-0003–REQ-0009](../repohost/spec.md#req-0003), `GitHubRepoHost` MUST enforce over GitHub REST (`X-GitHub-Api-Version: 2022-11-28`):
+Extending [RepoHost REQ-0003–REQ-0009](../repohost/spec.md#req-0003) and [REQ-0010](#req-0010) (for GHES endpoint resolution, redirect blocking, and runner-host custom CA loading), `GitHubRepoHost` MUST enforce over GitHub REST (`X-GitHub-Api-Version: 2022-11-28`):
 1. **Sticky Summary & Active-Comment Deduplication:** Upsert the bot-authored `<!-- codemender-summary -->` comment via Issues comments (`/repos/{owner}/{repo}/issues/{pr}/comments` and `PATCH /issues/comments/{id}`), and list existing bot-authored CodeMender review comments so rescans deduplicate against active current-diff bot comments rather than regenerating identical fixes.
 2. **PR Suggestion Fallback Ladder & Truncation:** Post single-file, single-hunk, fence-safe candidate-diff edits outside `.github/`, file creations/deletions, renames, binary/non-UTF-8 files, and mismatched `HEAD` checkouts via `POST /repos/{owner}/{repo}/pulls/{pr}/comments` (`commit_id=head_sha`, `path`, `line`, `side`, optional `start_line`/`start_side`) as a ` ```suggestion ` block; downgrade non-committable patches to a line-anchored collapsible `<details>` patch comment when an in-diff line exists, falling back on HTTP `422` (or omitted line) to a `subject_type: "file"` `<details>` patch comment and on a second HTTP `422` to `{server_url}/{repo}/actions/runs/{run_id}#artifacts`; and cap bodies at `65,536` chars on fence-safe line boundaries.
 3. **Verify Guards, Gate & `$GITHUB_OUTPUT`:** Restrict interactive `@codemender verify` (matched outside code fences/spans on bot `<!-- codemender-finding:<id> -->` threads) to non-fork `OWNER`/`MEMBER`/`COLLABORATOR` actors, cap concurrent PR verifications at `4` with a `45`-minute `in-progress` TTL for stale lock recovery, react with `eyes`, emit `verify_reply_id` from preflight so execution skips duplicate in-progress acknowledgments and posts the verdict reply to the review thread, post `POST /repos/{owner}/{repo}/statuses/{head_sha}` (`CodeMender / Security Gate`, `140`-char description cap), and delimit multiline `$GITHUB_OUTPUT` values with randomized `_EOF_<8-byte-hex>_` markers.
@@ -224,8 +237,81 @@ Extending [RepoHost REQ-0003–REQ-0009](../repohost/spec.md#req-0003), `GitHubR
 
 ### REQ-0009: `GitHubActionsArtifactStore`, In-Memory Zip Guard & Artifact Retention {#req-0009}
 
-Extending [RepoHost REQ-0010](../repohost/spec.md#req-0010), `GitHubActionsArtifactStore` MUST query `GET /repos/{owner}/{repo}/actions/artifacts?name=codemender-report-pr-{pr_number}&per_page=30`, discard expired entries, inspect non-expired artifact archives (`/actions/artifacts/{id}/zip`) newest-first strictly in memory (`findings/*.sarif` prioritized before `report.sarif`) without extracting files or symlinks to disk, skip any entry whose uncompressed size exceeds `20 MiB` (`20,971,520` bytes), map HTTP auth and rate-limit failures to `ArtifactStoreAuthError` and `ArtifactStoreRateLimitError`, and consume run bundles (`report.sarif` SARIF 2.1.0 compatible with GitHub Code Scanning, `report.md`, `findings/*.sarif`, `fixes/*.diff`, `verified/*.sarif`) uploaded with configurable `artifact_retention_days` (default `3`).
+Extending [RepoHost REQ-0010](../repohost/spec.md#req-0010), `GitHubActionsArtifactStore` MUST query `GET /repos/{owner}/{repo}/actions/artifacts?name=codemender-report-pr-{pr_number}&per_page=30`, discard expired entries, inspect non-expired artifact archives (`/actions/artifacts/{id}/zip`) newest-first strictly in memory (`findings/*.sarif` prioritized before `report.sarif`) without extracting files or symlinks to disk, skip any entry whose uncompressed size exceeds `20 MiB` (`20,971,520` bytes), map HTTP auth and rate-limit failures to `ArtifactStoreAuthError` and `ArtifactStoreRateLimitError`, and consume run bundles (`report.sarif` SARIF 2.1.0 compatible with GitHub Code Scanning, `report.md`, `findings/*.sarif`, `fixes/*.diff`, `verified/*.sarif`) uploaded with configurable `artifact_retention_days` (default `3`, using the conditional upload action version in [REQ-0011](#req-0011)).
+
+When downloading an artifact ZIP from `/actions/artifacts/{id}/zip`, the client MUST additionally enforce:
+1. **Single-Hop HTTPS Redirect & Credential Stripping:** Issue the initial request without automatic redirect following. Only a single redirect hop for HTTP status `301`, `302`, `303`, `307`, or `308` MAY be followed; missing `Location` headers, other `3xx` statuses, and chained second redirects MUST fail closed. The redirect target MUST use `https://` (rejecting `http://` downgrades and non-`https` schemes), MUST be fetched without the `Authorization` (or `Cookie`) header, and MUST retain the session's verified TLS trust store ([RepoHost REQ-0013](../repohost/spec.md#req-0013)) so both internal-PKI and publicly trusted blob stores verify.
+2. **Redirect Destination SSRF Guard:** Reject any redirect target whose IP literal or resolved destination IP address falls in loopback (`127.0.0.0/8`, `::1`), link-local or cloud metadata (`169.254.0.0/16`, including `169.254.169.254`, and `fe80::/10`), or unspecified (`0.0.0.0/8`, `::`) ranges—including IPv4-mapped IPv6 equivalents—while permitting RFC 1918 private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) for enterprise blob stores (such as internal MinIO).
+3. **Bounded Compressed Download Size:** Bound the in-memory compressed ZIP response body to at most `50 MiB` (`52,428,800` bytes), checking `Content-Length` when present and aborting while streaming if the limit is exceeded so an oversized archive cannot exhaust runner memory (in addition to the `20 MiB` per-entry uncompressed cap).
 
 #### Scenario: In-memory SARIF lookup skips oversized archive entries safely
-- **WHEN** `GitHubActionsArtifactStore.get_finding_sarif()` inspects `codemender-report-pr-42` containing an entry larger than `20 MiB` alongside a valid `findings/*.sarif` slice
+- **GIVEN** a non-expired artifact `codemender-report-pr-42` containing an entry larger than `20 MiB` uncompressed alongside a valid `findings/*.sarif` slice
+- **WHEN** `GitHubActionsArtifactStore.get_finding_sarif()` inspects the archive
 - **THEN** it MUST skip the oversized entry without writing to disk and return the matching single-finding SARIF document from the newest non-expired artifact.
+
+#### Scenario: Single-hop artifact ZIP download strips `Authorization` and blocks unsafe redirects
+- **GIVEN** `/actions/artifacts/10/zip` returns HTTP `302` redirecting to a pre-signed HTTPS URL on `https://10.20.0.5/blobs/10.zip` (RFC 1918 MinIO), or to `http://blobs.example.com/10.zip`, `https://169.254.169.254/latest`, or `https://127.0.0.1/10.zip`
+- **WHEN** the artifact client downloads artifact `10`
+- **THEN** it MUST follow the single RFC 1918 HTTPS hop with the `Authorization` header stripped (refusing any second `3xx` hop)
+- **AND** it MUST reject the `http://`, metadata (`169.254.169.254`), and loopback (`127.0.0.1`) targets without sending the `Authorization` header.
+
+#### Scenario: Oversized compressed artifact ZIP download is rejected before unbounded buffering
+- **GIVEN** an artifact ZIP download responds with a compressed payload larger than `50 MiB` (`52,428,800` bytes)
+- **WHEN** the artifact client streams the response
+- **THEN** it MUST abort the download once the limit is exceeded without buffering the full payload in memory.
+
+---
+
+### REQ-0010: GHES Endpoint Resolution, Redirect Blocking & Runner-Host Custom CA {#req-0010}
+
+Extending [RepoHost REQ-0012](../repohost/spec.md#req-0012) and [REQ-0013](../repohost/spec.md#req-0013) for private GHES 3.14+ deployments in Cloud Run mode:
+
+1. **Call-Time Endpoint Resolution:** When no explicit `api_url` argument is provided, GitHub REST helpers, `GitHubRepoHost`, `GitHubActionsArtifactStore`, and `cm-github` MUST resolve the API base URL at call time (never frozen at module import time):
+   - Use `GITHUB_API_URL` when set and non-empty after trimming.
+   - Otherwise derive from `GITHUB_SERVER_URL` when set and non-empty after trimming: `https://api.github.com` when the normalized host is `github.com`, or `<normalized_server_url>/api/v3` for a GHES host.
+   - Otherwise default to `https://api.github.com`.
+   - Every explicit or resolved URL MUST be validated and normalized per [RepoHost REQ-0012](../repohost/spec.md#req-0012), failing closed on invalid or non-HTTPS URLs so private tokens are never sent to `api.github.com` or an unsafe target.
+   - The deprecated `branches.py` module is explicitly out of scope for GHES routing.
+2. **Redirect Blocking on Standard REST Calls:** All standard GitHub REST reads and writes (outside the single-hop artifact ZIP download in [REQ-0009](#req-0009)) MUST disable automatic redirects and enforce origin and API path-prefix pagination matching per [RepoHost REQ-0012](../repohost/spec.md#req-0012).
+3. **Runner-Host Custom CA Resolution (No `ca_bundle_path` Input):** Custom CA bundle selection MUST resolve strictly from runner-host environment variables in first-non-empty precedence order:
+   1. `CODEMENDER_GITHUB_CA_BUNDLE`
+   2. `REQUESTS_CA_BUNDLE`
+   3. `CURL_CA_BUNDLE`
+   4. `SSL_CERT_FILE`
+   - When a non-empty value is found, it MUST be validated and appended onto `certifi` roots per [RepoHost REQ-0013](../repohost/spec.md#req-0013). If the highest-precedence non-empty value is invalid, resolution MUST fail closed rather than falling through to a lower-precedence variable.
+   - CodeMender MUST NOT modify `NODE_EXTRA_CA_CERTS` (runner administrators configure Node.js CA trust on the host) and MUST NOT expose a `ca_bundle_path` input on `codemender/cicd/.github/actions/codemender/action.yml`.
+
+#### Scenario: Call-time resolution derives the GHES API URL and rejects non-HTTPS values
+- **GIVEN** `GITHUB_API_URL` is unset and `GITHUB_SERVER_URL` is set to `https://ghes.example.com/` after module import
+- **WHEN** `GitHubRepoHost` or `GitHubActionsArtifactStore` resolves its API endpoint
+- **THEN** it MUST target `https://ghes.example.com/api/v3` rather than `https://api.github.com`
+- **AND** when `GITHUB_API_URL` is set to `http://ghes.example.com/api/v3`, resolution MUST fail closed without sending an HTTP request.
+
+#### Scenario: Custom CA resolution follows host env-var precedence and fails closed
+- **GIVEN** `CODEMENDER_GITHUB_CA_BUNDLE` is set to a valid CA file outside `$GITHUB_WORKSPACE` and `REQUESTS_CA_BUNDLE` is also set
+- **WHEN** the GitHub client constructs its HTTP session
+- **THEN** it MUST load `CODEMENDER_GITHUB_CA_BUNDLE` without modifying `NODE_EXTRA_CA_CERTS`
+- **AND** if `CODEMENDER_GITHUB_CA_BUNDLE` is set to `"false"` or a missing path while `SSL_CERT_FILE` is valid, session creation MUST fail closed rather than falling through.
+
+---
+
+### REQ-0011: GHES Composite Action Compatibility, Unified Python Setup & Zone 1 SARIF Outputs {#req-0011}
+
+For `codemender/cicd/.github/actions/codemender/action.yml` and the repository's GitHub Actions workflows:
+
+1. **Conditional Artifact Upload Action Version:** `codemender/cicd/.github/actions/codemender/action.yml` MUST upload run artifacts using `actions/upload-artifact@v4` when `github.server_url == 'https://github.com'` and `actions/upload-artifact@v3` when `github.server_url != 'https://github.com'` (because `@actions/artifact` v2+ used by `@v4` throws `GHESNotSupportedError` on GHES 3.14–3.20). Both branches MUST share the same run condition (`always() && steps.preflight.outputs.should_run == 'true'`), artifact name, path list, `if-no-files-found: ignore`, and `retention-days` input.
+2. **Zone 1 SARIF Outputs:** `codemender/cicd/.github/actions/codemender/action.yml` MUST declare two outputs for downstream Zone 1 consumers (such as SIEM or data-lake upload steps):
+   - `output_dir`: the path to the run's Zone 1 staging directory on the runner.
+   - `sarif_path`: the path to `report.sarif` inside `output_dir` when the scan ran and produced `report.sarif`, or empty string (`""`) when the run was skipped by preflight or did not produce `report.sarif`.
+3. **Unified `actions/setup-python` Version:** The monorepo's `codemender-cicd-scan.yml` workflow and `codemender/cicd/.github/actions/codemender/action.yml` MUST reference a single unified `actions/setup-python` version so restricted-egress GHES operators syncing actions via `actions-sync` do not have to mirror multiple versions.
+
+#### Scenario: Composite action selects `upload-artifact@v3` on GHES and `@v4` on `github.com`
+- **GIVEN** a scan run completes with `steps.preflight.outputs.should_run == 'true'`
+- **WHEN** `github.server_url` is `https://ghes.example.com` versus `https://github.com`
+- **THEN** `codemender/cicd/.github/actions/codemender/action.yml` MUST execute `actions/upload-artifact@v3` on GHES and `actions/upload-artifact@v4` on `github.com` with identical artifact naming, paths, and retention settings.
+
+#### Scenario: Composite action exposes Zone 1 SARIF outputs
+- **GIVEN** a workflow invokes `codemender/cicd/.github/actions/codemender`
+- **WHEN** a scan produces `report.sarif` inside the staging directory
+- **THEN** `output_dir` MUST resolve to that staging directory and `sarif_path` MUST resolve to `<output_dir>/report.sarif`
+- **AND** when preflight skips execution or `report.sarif` is not created, `sarif_path` MUST be empty (`""`).
