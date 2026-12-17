@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0005
 
@@ -89,7 +90,54 @@ resource "google_iam_workload_identity_pool" "wif_pool" {
   depends_on                = [google_project_service.enabled_apis["iam.googleapis.com"]]
 }
 
-# 4. Repo-Host-Agnostic Workload Identity Pool OIDC Provider (REQ-0001)
+locals {
+  oidc_jwks_private_fields = toset(["d", "p", "q", "dp", "dq", "qi", "oth", "k"])
+  oidc_jwks_x509_fields    = toset(["x5c", "x5t", "x5t#S256"])
+
+  oidc_jwks_trimmed       = var.oidc_jwks_json != null ? trimspace(var.oidc_jwks_json) : ""
+  oidc_jwks_supplied      = length(local.oidc_jwks_trimmed) > 0
+  oidc_jwks_expanded_path = local.oidc_jwks_supplied ? try(pathexpand(local.oidc_jwks_trimmed), "") : ""
+  oidc_jwks_is_file       = local.oidc_jwks_expanded_path != "" && try(fileexists(local.oidc_jwks_expanded_path), false)
+  oidc_jwks_raw           = !local.oidc_jwks_supplied ? null : (local.oidc_jwks_is_file ? try(file(local.oidc_jwks_expanded_path), null) : local.oidc_jwks_trimmed)
+  oidc_jwks_decoded       = local.oidc_jwks_raw != null ? try(jsondecode(local.oidc_jwks_raw), null) : null
+  oidc_jwks_is_object     = local.oidc_jwks_decoded != null && can(keys(local.oidc_jwks_decoded))
+  oidc_jwks_keys_is_list = (
+    local.oidc_jwks_is_object &&
+    try(
+      contains(keys(local.oidc_jwks_decoded), "keys") &&
+      local.oidc_jwks_decoded.keys != null &&
+      can(concat(local.oidc_jwks_decoded.keys, [])),
+      false
+    )
+  )
+
+  # Project each decoded JWK into a uniform object type so heterogeneous RSA/EC
+  # entries and list-valued fields (e.g. x5c) never trigger branch unification errors.
+  oidc_jwks_key_entries = !local.oidc_jwks_keys_is_list ? [] : [
+    for k in local.oidc_jwks_decoded.keys : {
+      is_object          = k != null && can(keys(k))
+      kty_valid          = try(k != null && can(keys(k)) && k.kty != null && k.kty == tostring(k.kty) && contains(["RSA", "EC"], k.kty), false)
+      kid_key            = try(k != null && can(keys(k)) && contains(keys(k), "kid") && k.kid != null ? jsonencode(k.kid) : null, null)
+      has_private_fields = try(k != null && can(keys(k)) && length(setintersection(toset(keys(k)), local.oidc_jwks_private_fields)) > 0, false)
+      has_x509_fields    = try(k != null && can(keys(k)) && length(setintersection(toset(keys(k)), local.oidc_jwks_x509_fields)) > 0, false)
+    }
+  ]
+
+  oidc_jwks_has_valid_structure = local.oidc_jwks_keys_is_list && alltrue([for k in local.oidc_jwks_key_entries : k.is_object])
+  oidc_jwks_kids                = [for k in local.oidc_jwks_key_entries : k.kid_key if k.kid_key != null]
+  oidc_jwks_has_private_fields  = anytrue([for k in local.oidc_jwks_key_entries : k.has_private_fields])
+  oidc_jwks_has_x509_fields     = anytrue([for k in local.oidc_jwks_key_entries : k.has_x509_fields])
+
+  # Emit compact canonical JSON only when supplied, structurally valid, and free
+  # of private/symmetric fields; preconditions still reject all invalid inputs.
+  oidc_jwks_canonical = (
+    local.oidc_jwks_supplied &&
+    local.oidc_jwks_has_valid_structure &&
+    !local.oidc_jwks_has_private_fields
+  ) ? jsonencode(local.oidc_jwks_decoded) : null
+}
+
+# 4. Repo-Host-Agnostic Workload Identity Pool OIDC Provider (REQ-0001, REQ-0008)
 resource "google_iam_workload_identity_pool_provider" "wif_provider" {
   project                            = var.gcp_project_id
   workload_identity_pool_id          = google_iam_workload_identity_pool.wif_pool.workload_identity_pool_id
@@ -101,7 +149,41 @@ resource "google_iam_workload_identity_pool_provider" "wif_provider" {
   attribute_condition = var.oidc_attribute_condition
 
   oidc {
-    issuer_uri = var.oidc_issuer_uri
+    issuer_uri        = var.oidc_issuer_uri
+    jwks_json         = local.oidc_jwks_canonical
+    allowed_audiences = length(var.oidc_allowed_audiences) > 0 ? var.oidc_allowed_audiences : null
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !local.oidc_jwks_supplied || (local.oidc_jwks_has_valid_structure && length(local.oidc_jwks_key_entries) > 0)
+      error_message = "oidc_jwks_json must be valid JSON (or a readable path to a JSON file) containing a top-level object with a non-empty 'keys' list of JWK objects."
+    }
+
+    precondition {
+      condition     = !local.oidc_jwks_supplied || !local.oidc_jwks_has_valid_structure || length(local.oidc_jwks_key_entries) <= 8
+      error_message = "oidc_jwks_json must contain at most 8 keys in 'keys'."
+    }
+
+    precondition {
+      condition     = !local.oidc_jwks_supplied || !local.oidc_jwks_has_valid_structure || alltrue([for k in local.oidc_jwks_key_entries : k.kty_valid])
+      error_message = "Every key in oidc_jwks_json must have a string 'kty' of 'RSA' or 'EC'."
+    }
+
+    precondition {
+      condition     = !local.oidc_jwks_supplied || !local.oidc_jwks_has_valid_structure || length(local.oidc_jwks_kids) == length(distinct(local.oidc_jwks_kids))
+      error_message = "Keys in oidc_jwks_json must not share duplicate 'kid' values."
+    }
+
+    precondition {
+      condition     = !local.oidc_jwks_supplied || !local.oidc_jwks_has_valid_structure || !local.oidc_jwks_has_private_fields
+      error_message = "oidc_jwks_json must contain public verification keys only and must not include private or symmetric key fields (d, p, q, dp, dq, qi, oth, k)."
+    }
+
+    precondition {
+      condition     = !local.oidc_jwks_supplied || !local.oidc_jwks_has_valid_structure || !local.oidc_jwks_has_x509_fields
+      error_message = "oidc_jwks_json must not contain X.509 fields (x5c, x5t, x5t#S256). Strip them before supplying the JWKS, for example: `jq '.keys |= map(del(.x5c, .x5t, .\"x5t#S256\"))' jwks.json`."
+    }
   }
 }
 

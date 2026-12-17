@@ -18,6 +18,7 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0008
 # Hermetic unit tests for repo-host-agnostic GCP Workload Identity Federation (WIF) module
 mock_provider "google" {}
 
@@ -275,6 +276,518 @@ run "wildcard_wif_principal_subpath_rejected" {
 
   expect_failures = [
     var.wif_principal_subpaths,
+  ]
+}
+
+run "oidc_jwks_and_audiences_default_omitted" {
+  command = plan
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].jwks_json == null
+    error_message = "Expected oidc.jwks_json to be null (live discovery) when oidc_jwks_json is omitted."
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].allowed_audiences == null
+    error_message = "Expected oidc.allowed_audiences to be null when oidc_allowed_audiences is omitted."
+  }
+}
+
+run "oidc_jwks_whitespace_and_empty_audiences_omitted" {
+  command = plan
+
+  variables {
+    oidc_jwks_json         = "   \n\t  "
+    oidc_allowed_audiences = []
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].jwks_json == null
+    error_message = "Expected oidc.jwks_json to be null when oidc_jwks_json is whitespace-only."
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].allowed_audiences == null
+    error_message = "Expected oidc.allowed_audiences to be null when oidc_allowed_audiences is empty."
+  }
+}
+
+run "oidc_jwks_empty_and_null_audiences_omitted" {
+  command = plan
+
+  variables {
+    oidc_jwks_json         = ""
+    oidc_allowed_audiences = null
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].jwks_json == null
+    error_message = "Expected oidc.jwks_json to be null when oidc_jwks_json is empty."
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].allowed_audiences == null
+    error_message = "Expected oidc.allowed_audiences to be null when oidc_allowed_audiences is null."
+  }
+}
+
+run "oidc_jwks_inline_pretty_printed_canonicalized" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = <<-EOT
+      {
+        "keys": [
+          {
+            "use": "sig",
+            "kty": "RSA",
+            "kid": "synthetic-rsa-1",
+            "alg": "RS256",
+            "n": "synthetic-public-rsa-modulus-placeholder",
+            "e": "AQAB"
+          },
+          {
+            "y": "synthetic-public-ec-y-placeholder",
+            "x": "synthetic-public-ec-x-placeholder",
+            "kty": "EC",
+            "kid": "synthetic-ec-1",
+            "crv": "P-256"
+          }
+        ]
+      }
+    EOT
+    oidc_allowed_audiences = [
+      "https://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/codemender-wif-pool/providers/codemender-wif-provider",
+      "https://sts.googleapis.com",
+    ]
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].jwks_json == "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"synthetic-rsa-1\",\"kty\":\"RSA\",\"n\":\"synthetic-public-rsa-modulus-placeholder\",\"use\":\"sig\"},{\"crv\":\"P-256\",\"kid\":\"synthetic-ec-1\",\"kty\":\"EC\",\"x\":\"synthetic-public-ec-x-placeholder\",\"y\":\"synthetic-public-ec-y-placeholder\"}]}"
+    error_message = "Expected inline pretty-printed JWKS to be normalized to compact canonical JSON."
+  }
+
+  assert {
+    condition = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].allowed_audiences == tolist([
+      "https://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/codemender-wif-pool/providers/codemender-wif-provider",
+      "https://sts.googleapis.com",
+    ])
+    error_message = "Expected oidc.allowed_audiences to match the supplied list."
+  }
+}
+
+run "oidc_jwks_file_path_canonicalized" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "tests/fixtures/valid_jwks.json"
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].jwks_json == "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"synthetic-rsa-1\",\"kty\":\"RSA\",\"n\":\"synthetic-public-rsa-modulus-placeholder\",\"use\":\"sig\"},{\"crv\":\"P-256\",\"kid\":\"synthetic-ec-1\",\"kty\":\"EC\",\"x\":\"synthetic-public-ec-x-placeholder\",\"y\":\"synthetic-public-ec-y-placeholder\"}]}"
+    error_message = "Expected file-path JWKS to be loaded and normalized to compact canonical JSON."
+  }
+}
+
+run "oidc_jwks_absent_and_null_kids_allowed" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "RSA"
+          n   = "synthetic-public-rsa-modulus-1"
+          e   = "AQAB"
+        },
+        {
+          kty = "EC"
+          kid = null
+          crv = "P-256"
+          x   = "synthetic-public-ec-x-1"
+          y   = "synthetic-public-ec-y-1"
+        },
+      ]
+    })
+  }
+
+  assert {
+    condition     = google_iam_workload_identity_pool_provider.wif_provider.oidc[0].jwks_json != null
+    error_message = "Expected JWKS entries with absent or null kid values to be accepted."
+  }
+}
+
+run "oidc_jwks_eight_keys_accepted" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        for i in range(8) : {
+          kty = "RSA"
+          kid = "synthetic-kid-${i}"
+          n   = "synthetic-modulus-${i}"
+          e   = "AQAB"
+        }
+      ]
+    })
+  }
+
+  assert {
+    condition     = length(jsondecode(google_iam_workload_identity_pool_provider.wif_provider.oidc[0].jwks_json).keys) == 8
+    error_message = "Expected JWKS with exactly 8 keys to be accepted."
+  }
+}
+
+run "oidc_jwks_invalid_json_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "{not-valid-json"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_missing_file_path_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "tests/fixtures/does_not_exist.json"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_non_object_root_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "[]"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_missing_keys_field_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "{}"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_non_list_keys_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "{\"keys\":\"not-a-list\"}"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_object_keys_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "{\"keys\":{\"k1\":{\"kty\":\"RSA\",\"n\":\"synthetic\",\"e\":\"AQAB\"}}}"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_non_object_key_entry_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "{\"keys\":[123]}"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_empty_keys_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = "{\"keys\":[]}"
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_nine_keys_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        for i in range(9) : {
+          kty = "RSA"
+          kid = "synthetic-kid-${i}"
+          n   = "synthetic-modulus-${i}"
+          e   = "AQAB"
+        }
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_unsupported_kty_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "oct"
+          kid = "synthetic-oct-1"
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_non_primitive_kty_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = ["RSA"]
+          kid = "synthetic-bad-kty-1"
+          n   = "synthetic-modulus"
+          e   = "AQAB"
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_duplicate_kid_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "RSA"
+          kid = "synthetic-dup"
+          n   = "synthetic-modulus-1"
+          e   = "AQAB"
+        },
+        {
+          kty = "RSA"
+          kid = "synthetic-dup"
+          n   = "synthetic-modulus-2"
+          e   = "AQAB"
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_private_field_d_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "RSA"
+          kid = "synthetic-priv-1"
+          n   = "synthetic-modulus"
+          e   = "AQAB"
+          d   = "synthetic-private-placeholder"
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_symmetric_field_k_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "RSA"
+          kid = "synthetic-sym-1"
+          n   = "synthetic-modulus"
+          e   = "AQAB"
+          k   = "synthetic-symmetric-placeholder"
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_private_field_null_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "RSA"
+          kid = "synthetic-priv-null-1"
+          n   = "synthetic-modulus"
+          e   = "AQAB"
+          oth = null
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_x5c_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "RSA"
+          kid = "synthetic-x5c-1"
+          n   = "synthetic-modulus"
+          e   = "AQAB"
+          x5c = ["synthetic-cert-placeholder"]
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_x5t_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty = "RSA"
+          kid = "synthetic-x5t-1"
+          n   = "synthetic-modulus"
+          e   = "AQAB"
+          x5t = "synthetic-thumbprint-placeholder"
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_jwks_x5t_s256_rejected" {
+  command = plan
+
+  variables {
+    oidc_jwks_json = jsonencode({
+      keys = [
+        {
+          kty        = "RSA"
+          kid        = "synthetic-x5t-s256-1"
+          n          = "synthetic-modulus"
+          e          = "AQAB"
+          "x5t#S256" = "synthetic-thumbprint-s256-placeholder"
+        },
+      ]
+    })
+  }
+
+  expect_failures = [
+    google_iam_workload_identity_pool_provider.wif_provider,
+  ]
+}
+
+run "oidc_allowed_audiences_empty_entry_rejected" {
+  command = plan
+
+  variables {
+    oidc_allowed_audiences = ["https://sts.googleapis.com", ""]
+  }
+
+  expect_failures = [
+    var.oidc_allowed_audiences,
+  ]
+}
+
+run "oidc_allowed_audiences_whitespace_entry_rejected" {
+  command = plan
+
+  variables {
+    oidc_allowed_audiences = ["   \t  "]
+  }
+
+  expect_failures = [
+    var.oidc_allowed_audiences,
+  ]
+}
+
+run "oidc_allowed_audiences_null_entry_rejected" {
+  command = plan
+
+  variables {
+    oidc_allowed_audiences = ["https://sts.googleapis.com", null]
+  }
+
+  expect_failures = [
+    var.oidc_allowed_audiences,
   ]
 }
 
